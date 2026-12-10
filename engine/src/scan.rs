@@ -114,6 +114,9 @@ struct Ctx<'a> {
 /// Scans `root` and saves it as a new scan. Blocks until done; run it on a
 /// background thread and poll `progress`.
 pub fn scan(store: &Store, root: &Path, temporary: bool, progress: &Progress) -> Result<ScanOutcome> {
+    if let Some(target) = crate::adb::parse(root) {
+        return crate::adb::scan(store, &target, temporary, progress);
+    }
     let t0 = std::time::Instant::now();
     let started_at = now();
     let root = platform::canonical_root(root);

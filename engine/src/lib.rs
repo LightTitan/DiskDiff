@@ -1,5 +1,6 @@
 //! DiskDiff's engine: scanning, the deduplicating snapshot store, and diffs.
 
+pub mod adb;
 pub mod insights;
 pub mod cloud;
 pub mod listing;

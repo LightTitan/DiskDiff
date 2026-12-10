@@ -5,7 +5,7 @@
 //! `state.show_manage` is set. Closes with ×, Escape, or a click outside.
 
 use crate::format;
-use crate::state::{AppState, file_manager, location_detail, location_name};
+use crate::state::{AppState, file_manager};
 use crate::theme::{ActivePalette, Palette};
 use crate::widgets::{icon, icon_button, spinner};
 use diskdiff_engine::ScanInfo;
@@ -114,7 +114,7 @@ impl ManageView {
         groups.sort_by(|a, b| {
             b.tracked
                 .cmp(&a.tracked)
-                .then_with(|| location_name(&a.root).to_lowercase().cmp(&location_name(&b.root).to_lowercase()))
+                .then_with(|| s.location_name(&a.root).to_lowercase().cmp(&s.location_name(&b.root).to_lowercase()))
                 .then_with(|| a.root.cmp(&b.root))
         });
         groups
@@ -368,8 +368,11 @@ impl ManageView {
     fn group(&self, p: &Palette, gi: usize, g: &Group, current: Option<i64>, compare: Option<i64>, cx: &mut Context<Self>) -> AnyElement {
         let open = !self.collapsed.contains(&g.root);
         let root = g.root.clone();
-        let name = location_name(&g.root);
-        let detail = location_detail(&g.root);
+        let is_phone = diskdiff_engine::adb::is_adb(&g.root);
+        let (name, detail) = {
+            let s = self.state.read(cx);
+            (s.location_name(&g.root), s.location_detail(&g.root))
+        };
         let n = g.scans.len();
         let header = div()
             .id(SharedString::from(format!("group-{gi}")))
@@ -388,7 +391,7 @@ impl ManageView {
                 cx.notify();
             }))
             .child(icon(if open { IconName::ChevronDown } else { IconName::ChevronRight }, 14., p.dim))
-            .child(icon(IconName::HardDrive, 14., p.dim))
+            .child(icon(if is_phone { IconName::Smartphone } else { IconName::HardDrive }, 14., p.dim))
             .child(div().flex_shrink_0().font_weight(FontWeight::SEMIBOLD).child(name))
             .child(
                 div()

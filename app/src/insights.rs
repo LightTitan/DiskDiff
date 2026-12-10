@@ -6,7 +6,7 @@
 //! and cached per scan, compare scan and data version.
 
 use crate::format;
-use crate::state::{AppState, InsightsTab, Screen, file_manager, location_name};
+use crate::state::{AppState, InsightsTab, Screen, file_manager};
 use crate::theme::{ActivePalette, Palette};
 use crate::widgets::{icon, link, segmented, spinner};
 use diskdiff_engine::insights::{self, ChangeSummary, Finding, FindingKind, LargeFolder};
@@ -211,7 +211,7 @@ impl Render for InsightsView {
 // ---- header ---------------------------------------------------------------
 
 impl InsightsView {
-    fn header(&self, p: &Palette, tab: InsightsTab, cur: Option<&ScanInfo>, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn header(&self, p: &Palette, tab: InsightsTab, cur: Option<&ScanInfo>, cx: &mut Context<Self>) -> impl IntoElement {
         let tabs = [
             (InsightsTab::Suggestions, "Suggestions"),
             (InsightsTab::Largest, "Largest"),
@@ -219,7 +219,8 @@ impl InsightsView {
         ];
         let context = cur.map(|c| {
             let kind = if c.temporary { "Temporary scan" } else { "Scan" };
-            format!("{kind} of {} · {}", location_name(Path::new(&c.root)), format::date(c.started_at))
+            let name = self.state.read(cx).location_name(Path::new(&c.root));
+            format!("{kind} of {name} · {}", format::date(c.started_at))
         });
         div()
             .flex_shrink_0()
@@ -532,13 +533,15 @@ impl InsightsView {
                             .flex()
                             .gap(px(6.))
                             .child(Button::new(SharedString::from(format!("{id}-go"))).small().label("Go to folder").on_click(move |_, w, cx| go(w, cx)))
-                            .child(
-                                Button::new(SharedString::from(format!("{id}-reveal")))
-                                    .small()
-                                    .icon(Icon::new(IconName::ExternalLink))
-                                    .tooltip(format!("Show in {}", file_manager()))
-                                    .on_click(move |_, _, _| diskdiff_engine::platform::reveal(&reveal_path)),
-                            )
+                            .when(!diskdiff_engine::adb::is_adb(&reveal_path), |el| {
+                                el.child(
+                                    Button::new(SharedString::from(format!("{id}-reveal")))
+                                        .small()
+                                        .icon(Icon::new(IconName::ExternalLink))
+                                        .tooltip(format!("Show in {}", file_manager()))
+                                        .on_click(move |_, _, _| diskdiff_engine::platform::reveal(&reveal_path)),
+                                )
+                            })
                             .child(
                                 Button::new(SharedString::from(format!("{id}-hide")))
                                     .small()

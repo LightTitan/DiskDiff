@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DiskSpace {
     pub total: u64,
     pub free: u64,
@@ -68,6 +68,9 @@ pub fn dev_of(_: &Path) -> u64 {
 /// over 260 characters, which need it. A network share (`\\?\UNC\…`, left
 /// alone by `dunce`) becomes `\\server\share\…`.
 pub fn canonical_root(root: &Path) -> PathBuf {
+    if let Some(norm) = crate::adb::normalize(root) {
+        return norm;
+    }
     let c = dunce::canonicalize(root).unwrap_or_else(|_| root.to_owned());
     plain_unc(c)
 }
@@ -574,6 +577,9 @@ pub fn has_full_access() -> bool {
 
 /// Shows a path in Finder / Explorer, selected.
 pub fn reveal(path: &Path) {
+    if crate::adb::is_adb(path) {
+        return;
+    }
     #[cfg(target_os = "macos")]
     let _ = std::process::Command::new("open").arg("-R").arg(path).spawn();
     #[cfg(windows)]
@@ -584,6 +590,9 @@ pub fn reveal(path: &Path) {
 
 /// Opens a file or folder with its default application.
 pub fn open(path: &Path) {
+    if crate::adb::is_adb(path) {
+        return;
+    }
     #[cfg(target_os = "macos")]
     let _ = std::process::Command::new("open").arg(path).spawn();
     #[cfg(windows)]

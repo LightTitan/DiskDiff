@@ -1,6 +1,7 @@
 //! Preferences that survive a relaunch, stored as JSON next to the database.
 
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -19,6 +20,8 @@ pub struct Settings {
     pub favorites: Option<Vec<PathBuf>>,
     pub show_sidebar: bool,
     pub sidebar_width: f32,
+    /// Last known friendly names of Android devices, keyed by ADB serial.
+    pub device_names: HashMap<String, String>,
 }
 
 impl Default for Settings {
@@ -32,6 +35,7 @@ impl Default for Settings {
             favorites: None,
             show_sidebar: true,
             sidebar_width: crate::sidebar::DEFAULT_WIDTH,
+            device_names: HashMap::new(),
         }
     }
 }

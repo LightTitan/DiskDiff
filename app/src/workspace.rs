@@ -6,10 +6,11 @@ use crate::format;
 use crate::graph::GraphView;
 use crate::insights::InsightsView;
 use crate::manage::ManageView;
-use crate::state::{AppState, Screen, SortKey, location_detail, location_name};
+use crate::state::{AppState, Screen, SortKey, location_detail_with, location_name_with};
 use crate::summary::SummaryView;
 use crate::theme::{ActivePalette, Palette};
 use crate::widgets::{icon, icon_button, segmented};
+use diskdiff_engine::adb;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
@@ -54,7 +55,10 @@ impl Workspace {
         .detach();
         cx.observe_window_activation(window, |this: &mut Self, window, cx| {
             if window.is_window_active() {
-                this.state.update(cx, |s, cx| s.check_access(cx));
+                this.state.update(cx, |s, cx| {
+                    s.check_access(cx);
+                    s.refresh_adb_devices(cx);
+                });
             }
         })
         .detach();
@@ -194,7 +198,7 @@ impl Workspace {
             .border_color(p.border)
             .child(primary)
             .child(location_el)
-            .when_some(s.job.as_ref(), |el, job| el.child(scan_pill(job, p, state.clone())))
+            .when_some(s.job.as_ref(), |el, job| el.child(scan_pill(job, s.location_name(&job.root), p, state.clone())))
             .child(div().flex_1().min_w(px(8.)))
             .child(
                 div().flex().items_center().gap(px(6.)).child(div().text_size(px(11.)).text_color(p.dim).child("Graph")).child(
@@ -260,29 +264,38 @@ impl Workspace {
 
     fn location_menu(&self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let s = self.state.read(cx);
-        let label = s.location.as_deref().map(location_name).unwrap_or_else(|| "Add location…".into());
-        let tooltip: SharedString = s.location.as_ref().map(|l| l.display().to_string()).unwrap_or("Choose a scan location".into()).into();
+        let device_names = s.settings.device_names.clone();
+        let label = s.location.as_deref().map(|l| s.location_name(l)).unwrap_or_else(|| "Add location…".into());
+        let tooltip: SharedString = s
+            .location
+            .as_deref()
+            .map(|l| s.display_path(l))
+            .unwrap_or_else(|| "Choose a scan location".into())
+            .into();
+        let is_phone = s.location.as_deref().is_some_and(adb::is_adb);
         let locations = s.settings.locations.clone();
         let current_loc = s.location.clone();
         let temp = s.scans.iter().rev().find(|x| x.temporary).map(|x| (x.id, PathBuf::from(&x.root)));
         let cur_temp = s.current_scan().is_some_and(|c| c.temporary);
+        let adb_devices = s.adb_devices.clone();
+        let adb_available = s.adb_available;
         let state = self.state.clone();
         let entity = cx.entity();
         let _ = p;
         Button::new("location")
             .small()
-            .icon(Icon::new(IconName::HardDrive))
+            .icon(Icon::new(if is_phone { IconName::Smartphone } else { IconName::HardDrive }))
             .label(label)
             .tooltip(tooltip)
             .disabled(s.job.is_some())
             .dropdown_menu(move |menu, _, _| {
-                let mut menu = menu.min_w(px(240.)).max_w(px(360.));
+                let mut menu = menu.min_w(px(260.)).max_w(px(400.));
                 if let Some((id, root)) = &temp {
                     let state = state.clone();
                     let (id, root) = (*id, root.clone());
                     menu = menu
                         .item(
-                            PopupMenuItem::new(format!("Temporary: {}", location_name(&root)))
+                            PopupMenuItem::new(format!("Temporary: {}", location_name_with(&root, &device_names)))
                                 .checked(cur_temp)
                                 .on_click(move |_, _, cx| {
                                     state.update(cx, |s, cx| {
@@ -297,15 +310,87 @@ impl Workspace {
                 for loc in &locations {
                     let state = state.clone();
                     let l = loc.clone();
-                    let detail = location_detail(loc);
-                    let name = location_name(loc);
+                    let detail = location_detail_with(loc, &device_names);
+                    let name = location_name_with(loc, &device_names);
                     let text = if detail.is_empty() { name } else { format!("{name}  —  {detail}") };
+                    let loc_icon = if adb::is_adb(loc) { IconName::Smartphone } else { IconName::HardDrive };
                     menu = menu.item(
                         PopupMenuItem::new(text)
+                            .icon(Icon::new(loc_icon))
                             .checked(current_loc.as_ref() == Some(loc) && !cur_temp)
                             .on_click(move |_, _, cx| state.update(cx, |s, cx| s.set_location(l.clone(), cx))),
                     );
                 }
+
+                // Connected Android devices over ADB.
+                if !adb_devices.is_empty() || adb_available == Some(true) {
+                    menu = menu.separator();
+                    if adb_devices.is_empty() {
+                        menu = menu.item(PopupMenuItem::new("No Android devices connected").disabled(true));
+                    } else {
+                        for dev in &adb_devices {
+                            match &dev.state {
+                                adb::DeviceState::Ready => {
+                                    for st in &dev.storages {
+                                        let state = state.clone();
+                                        let root = st.root.clone();
+                                        let text = match st.space {
+                                            Some(sp) if sp.total > 0 => format!(
+                                                "{} — {} ({} free)",
+                                                dev.name,
+                                                st.label,
+                                                format::bytes(sp.free)
+                                            ),
+                                            _ => format!("{} — {}", dev.name, st.label),
+                                        };
+                                        menu = menu.item(
+                                            PopupMenuItem::new(text)
+                                                .icon(Icon::new(IconName::Smartphone))
+                                                .checked(current_loc.as_ref() == Some(&root) && !cur_temp)
+                                                .on_click(move |_, _, cx| {
+                                                    state.update(cx, |s, cx| s.set_location(root.clone(), cx))
+                                                }),
+                                        );
+                                    }
+                                }
+                                adb::DeviceState::Unauthorized => {
+                                    menu = menu.item(
+                                        PopupMenuItem::new(format!("{} — allow USB debugging on phone", dev.name))
+                                            .icon(Icon::new(IconName::Smartphone))
+                                            .disabled(true),
+                                    );
+                                }
+                                adb::DeviceState::Offline => {
+                                    menu = menu.item(
+                                        PopupMenuItem::new(format!("{} — offline", dev.name))
+                                            .icon(Icon::new(IconName::Smartphone))
+                                            .disabled(true),
+                                    );
+                                }
+                                adb::DeviceState::Other(st) => {
+                                    menu = menu.item(
+                                        PopupMenuItem::new(format!("{} — {st}", dev.name))
+                                            .icon(Icon::new(IconName::Smartphone))
+                                            .disabled(true),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    let state_refresh = state.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new("Refresh Android devices")
+                            .icon(Icon::new(IconName::RefreshCw))
+                            .on_click(move |_, _, cx| state_refresh.update(cx, |s, cx| s.refresh_adb_devices(cx))),
+                    );
+                } else if adb_available == Some(false) {
+                    menu = menu.separator().item(
+                        PopupMenuItem::new("Android devices (install ADB to enable)")
+                            .icon(Icon::new(IconName::Smartphone))
+                            .disabled(true),
+                    );
+                }
+
                 let entity = entity.clone();
                 let state2 = state.clone();
                 let forget = current_loc.clone().filter(|_| !cur_temp && locations.len() > 1);
@@ -314,7 +399,7 @@ impl Workspace {
                 );
                 if let Some(loc) = forget {
                     menu = menu.item(
-                        PopupMenuItem::new(format!("Forget “{}”", location_name(&loc)))
+                        PopupMenuItem::new(format!("Forget “{}”", location_name_with(&loc, &device_names)))
                             .on_click(move |_, _, cx| state2.update(cx, |s, cx| s.forget_location(&loc, cx))),
                     );
                 }
@@ -445,7 +530,7 @@ pub fn pick_folder(state: Entity<AppState>, temporary: bool, cx: &mut App) {
     .detach();
 }
 
-fn scan_pill(job: &crate::state::ScanJob, p: &Palette, state: Entity<AppState>) -> impl IntoElement {
+fn scan_pill(job: &crate::state::ScanJob, name: String, p: &Palette, state: Entity<AppState>) -> impl IntoElement {
     let pr = &job.progress;
     let files = pr.files.load(Relaxed);
     let dirs = pr.dirs.load(Relaxed);
@@ -486,7 +571,7 @@ fn scan_pill(job: &crate::state::ScanJob, p: &Palette, state: Entity<AppState>) 
                 .whitespace_nowrap()
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(p.text)
-                .child(location_name(&job.root)),
+                .child(name),
         )
         .child(cell(format!("{} folders", format::count(dirs)), 104.))
         .child(cell(format!("{} files", format::count(files)), 104.))

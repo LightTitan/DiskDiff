@@ -5,8 +5,9 @@
 //! to change it; every change ends in `cx.notify()` so observers re-render.
 
 use crate::settings::Settings;
-use diskdiff_engine::{Progress, ScanInfo, Store, query};
+use diskdiff_engine::{Progress, ScanInfo, Store, adb, query};
 use gpui_kit::*;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -89,6 +90,12 @@ pub struct AppState {
     /// Full Disk Access as last checked; `None` until the first check.
     pub full_access: Option<bool>,
     pub access_prompt_dismissed: bool,
+    /// Connected Android devices discovered via ADB.
+    pub adb_devices: Vec<adb::Device>,
+    /// Whether `adb` is installed; `None` until the first check completes.
+    pub adb_available: Option<bool>,
+    /// True while a background `adb devices` refresh is in flight.
+    adb_refreshing: bool,
     /// The running and last finished scan as agents see them; read off the
     /// main thread by the control server.
     pub jobs: crate::control::Jobs,
@@ -117,6 +124,9 @@ impl AppState {
             show_manage: false,
             full_access: None,
             access_prompt_dismissed: false,
+            adb_devices: Vec::new(),
+            adb_available: None,
+            adb_refreshing: false,
             jobs: Default::default(),
             counter: 0,
             next_job: 0,
@@ -140,6 +150,7 @@ impl AppState {
             .or_else(|| s.settings.locations.first().cloned());
         s.select_newest();
         s.check_access(cx);
+        s.refresh_adb_devices(cx);
         s.seed_favorites();
         s
     }
@@ -519,6 +530,73 @@ impl AppState {
             cx.notify();
         }
     }
+
+    /// Refreshes connected Android devices via ADB on a background thread.
+    pub fn refresh_adb_devices(&mut self, cx: &mut Context<Self>) {
+        if self.adb_refreshing {
+            return;
+        }
+        self.adb_refreshing = true;
+        let task = cx.background_executor().spawn(async move { adb::list_devices() });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |s, cx| {
+                s.adb_refreshing = false;
+                match result {
+                    Ok(Some(devs)) => {
+                        let mut changed_names = false;
+                        for d in &devs {
+                            if d.state == adb::DeviceState::Ready
+                                && s.settings.device_names.get(&d.serial) != Some(&d.name)
+                            {
+                                s.settings.device_names.insert(d.serial.clone(), d.name.clone());
+                                changed_names = true;
+                            }
+                        }
+                        if changed_names {
+                            s.settings.save();
+                        }
+                        let changed = s.adb_available != Some(true) || s.adb_devices != devs;
+                        s.adb_available = Some(true);
+                        s.adb_devices = devs;
+                        if changed || changed_names {
+                            cx.notify();
+                        }
+                    }
+                    Ok(None) => {
+                        let changed = s.adb_available != Some(false) || !s.adb_devices.is_empty();
+                        s.adb_available = Some(false);
+                        s.adb_devices.clear();
+                        if changed {
+                            cx.notify();
+                        }
+                    }
+                    Err(_) => {
+                        if s.adb_available.is_none() {
+                            s.adb_available = Some(true);
+                        }
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn location_name(&self, p: &Path) -> String {
+        location_name_with(p, &self.settings.device_names)
+    }
+
+    pub fn location_detail(&self, p: &Path) -> String {
+        location_detail_with(p, &self.settings.device_names)
+    }
+
+    pub fn display_path(&self, p: &Path) -> String {
+        if let Some(t) = adb::parse(p) {
+            let name = self.settings.device_names.get(&t.serial).map(String::as_str);
+            return adb::display_path(p, name).unwrap_or_else(|| p.display().to_string());
+        }
+        p.display().to_string()
+    }
 }
 
 /// Bytes in use on the scanned volume at scan time, as System Settings shows
@@ -527,16 +605,47 @@ pub fn used_bytes(s: &ScanInfo) -> u64 {
     if s.disk_total > 0 { s.disk_used() } else { s.size }
 }
 
-/// "Root" for `/`, else the last path segment.
-pub fn location_name(p: &Path) -> String {
+/// "Root" for `/`, friendly name for Android devices, else the last path segment.
+pub fn location_name_with(p: &Path, device_names: &HashMap<String, String>) -> String {
+    if let Some(t) = adb::parse(p) {
+        let dev = device_names
+            .get(&t.serial)
+            .cloned()
+            .unwrap_or_else(|| format!("Android ({})", t.serial));
+        if t.remote_path == "/storage/emulated/0"
+            || t.remote_path == "/sdcard"
+            || t.remote_path == "/storage/self/primary"
+        {
+            return dev;
+        }
+        if t.is_storage_root() {
+            return format!("{dev} · {}", t.storage_label());
+        }
+        return t
+            .remote_path
+            .rsplit('/')
+            .find(|s| !s.is_empty())
+            .unwrap_or(&dev)
+            .to_owned();
+    }
     if p.parent().is_none() {
         return if cfg!(windows) { p.display().to_string() } else { "Startup Disk".into() };
     }
     p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.display().to_string())
 }
 
-/// Parent directory shown as secondary detail, empty for roots.
-pub fn location_detail(p: &Path) -> String {
+/// Parent directory shown as secondary detail, empty for local roots.
+pub fn location_detail_with(p: &Path, device_names: &HashMap<String, String>) -> String {
+    if let Some(t) = adb::parse(p) {
+        if t.is_storage_root() {
+            return format!("Android · {}", t.storage_label());
+        }
+        let dev = device_names
+            .get(&t.serial)
+            .cloned()
+            .unwrap_or_else(|| format!("Android ({})", t.serial));
+        return format!("{dev} · {}", t.remote_path);
+    }
     match p.parent() {
         Some(parent) => parent.display().to_string(),
         None => String::new(),
@@ -580,5 +689,21 @@ mod path_tests {
         let shown = wrappable_path(Path::new("/data/Projects/app/node_modules"));
         assert_eq!(shown.matches('\u{200B}').count(), 4);
         assert_eq!(shown.replace('\u{200B}', ""), "/data/Projects/app/node_modules");
+    }
+
+    #[test]
+    fn adb_locations_format_with_device_names() {
+        let mut names = std::collections::HashMap::new();
+        names.insert("DEV001".to_owned(), "Demo Phone".to_owned());
+        let internal = Path::new("adb://DEV001/storage/emulated/0");
+        assert_eq!(super::location_name_with(internal, &names), "Demo Phone");
+        assert_eq!(super::location_detail_with(internal, &names), "Android · Internal storage");
+
+        let sd = Path::new("adb://DEV001/storage/1A2B-3C4D");
+        assert_eq!(super::location_name_with(sd, &names), "Demo Phone · SD card (1A2B-3C4D)");
+
+        let sub = Path::new("adb://DEV001/storage/emulated/0/DCIM");
+        assert_eq!(super::location_name_with(sub, &names), "DCIM");
+        assert_eq!(super::location_detail_with(sub, &names), "Demo Phone · /storage/emulated/0/DCIM");
     }
 }

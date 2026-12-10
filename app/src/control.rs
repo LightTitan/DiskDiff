@@ -76,6 +76,9 @@ fn running_job(r: &Running) -> RunningJob {
 
 /// Why a path can't be scanned, as told to the agent.
 fn check_path(path: &Path) -> Result<(), String> {
+    if diskdiff_engine::adb::is_adb(path) {
+        return Ok(());
+    }
     if !path.is_absolute() {
         return Err(format!("{} is not an absolute path", path.display()));
     }
@@ -218,6 +221,7 @@ mod tests {
         assert!(check_path(&dir.join("film.mp4")).unwrap_err().contains("not a folder"));
         assert!(check_path(&dir.join("Missing")).unwrap_err().contains("cannot open"));
         assert!(check_path(Path::new("Photos")).unwrap_err().contains("not an absolute path"));
+        assert!(check_path(Path::new("adb://DEV001/storage/emulated/0")).is_ok());
         let _ = std::fs::remove_dir_all(dir);
     }
 }

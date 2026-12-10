@@ -224,8 +224,8 @@ pub struct Browser {
     typed: String,
     typed_at: Instant,
     copied_at: Option<Instant>,
-    /// Free space on the disk right now, for the probed path.
-    free: Option<(PathBuf, u64)>,
+    /// Disk space right now, for the probed path.
+    free: Option<(PathBuf, platform::DiskSpace)>,
     reveal_seen: u64,
     /// Horizontal scroll to apply after the next layout (columns not laid out yet).
     pending_reveal_col: Option<usize>,
@@ -622,6 +622,10 @@ impl Browser {
 
     fn update_free_space(&mut self) {
         let Some(p) = self.selected_path() else { return };
+        if diskdiff_engine::adb::is_adb(&p) {
+            self.free = None;
+            return;
+        }
         // The nearest existing ancestor: the selection may be gone from disk.
         let mut probe = p.clone();
         while !probe.exists() {
@@ -633,7 +637,7 @@ impl Browser {
             return;
         }
         if let Some(d) = platform::disk_space(&probe) {
-            self.free = Some((probe, d.free));
+            self.free = Some((probe, d));
         }
     }
 
@@ -809,6 +813,12 @@ impl Browser {
 
     fn reveal_in_finder(&mut self, cx: &mut Context<Self>) {
         let Some(p) = self.selected_path() else { return };
+        if diskdiff_engine::adb::is_adb(&p) {
+            self.state.update(cx, |s, cx| {
+                s.notify_toast("Showing items in the file manager isn’t supported for Android devices.", None, cx)
+            });
+            return;
+        }
         if p.exists() {
             platform::reveal(&p);
         } else {
@@ -835,13 +845,19 @@ impl Browser {
     }
 
     fn toggle_favorite(&mut self, cx: &mut Context<Self>) {
-        if let Some(p) = self.selected_folder() {
+        if let Some(p) = self.selected_folder().filter(|p| !diskdiff_engine::adb::is_adb(p)) {
             self.state.update(cx, |s, cx| s.toggle_favorite(p, cx));
         }
     }
 
     fn open_item(&mut self, cx: &mut Context<Self>) {
         let Some(p) = self.selected_path() else { return };
+        if diskdiff_engine::adb::is_adb(&p) {
+            self.state.update(cx, |s, cx| {
+                s.notify_toast("Opening files directly isn’t supported for Android devices.", None, cx)
+            });
+            return;
+        }
         if p.exists() {
             platform::open(&p);
         } else {
@@ -1246,7 +1262,8 @@ impl Browser {
                     .into_any_element(),
             );
         }
-        let meta = std::fs::symlink_metadata(&path).ok();
+        let is_adb = diskdiff_engine::adb::is_adb(&path);
+        let meta = if is_adb { None } else { std::fs::symlink_metadata(&path).ok() };
         let modified = meta.as_ref().and_then(|m| m.modified().ok()).and_then(unix);
         let created = meta.as_ref().and_then(|m| m.created().ok()).and_then(unix);
         let kind = path.extension().map(|e| format!("{} file", e.to_string_lossy().to_uppercase())).unwrap_or("File".into());
@@ -1307,20 +1324,21 @@ impl Browser {
                 .when(comparing, |el| el.child(detail("Change", delta_text)))
                 .when_some(modified, |el, t| el.child(detail("Modified", format::long_date(t))))
                 .when_some(created, |el, t| el.child(detail("Created", format::long_date(t))))
-                .when(meta.is_none(), |el| el.child(div().text_size(px(12.)).text_color(p.dim).child("No longer on disk.")))
+                .when(!is_adb && meta.is_none(), |el| el.child(div().text_size(px(12.)).text_color(p.dim).child("No longer on disk.")))
                 .into_any_element(),
         )
     }
 
     fn status_bar(&self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
         let path = self.selected_path().or_else(|| self.root.clone());
-        let path_text = path.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
+        let is_adb = path.as_deref().is_some_and(diskdiff_engine::adb::is_adb);
+        let path_text = path.as_deref().map(|p| self.state.read(cx).display_path(p)).unwrap_or_default();
         let copied = self.copied_at.is_some_and(|t| t.elapsed() < Duration::from_millis(1500));
         let has_path = path.is_some();
         let (free, free_tip) = free_space_text(self.state.read(cx).current_scan(), self.free.as_ref().map(|f| f.1));
         let this = cx.entity();
         let (t1, t2, t3, t4) = (this.clone(), this.clone(), this.clone(), this);
-        let folder = self.selected_folder();
+        let folder = self.selected_folder().filter(|f| !diskdiff_engine::adb::is_adb(f));
         let starred = folder.as_ref().is_some_and(|f| self.state.read(cx).is_favorite(f));
         div()
             .h(px(32.))
@@ -1365,8 +1383,12 @@ impl Browser {
             .child(icon_button_disabled(
                 "reveal",
                 IconName::FolderOpen,
-                format!("Show in {} ({})", file_manager(), keys("⌘R", "Ctrl+R")),
-                !has_path,
+                if is_adb {
+                    "Not available for Android devices".to_string()
+                } else {
+                    format!("Show in {} ({})", file_manager(), keys("⌘R", "Ctrl+R"))
+                },
+                !has_path || is_adb,
                 move |_, cx| t1.update(cx, |this, cx| this.reveal_in_finder(cx)),
             ))
             .child(icon_button_disabled(
@@ -1382,26 +1404,41 @@ impl Browser {
     }
 }
 
-/// The status bar's available-space label and its tooltip. The columns show
+/// The status bar's disk-space label and its tooltip. The columns show
 /// the scan, so the label leads with the space recorded with it, then what
-/// is available now. Scans that recorded no space show only now.
-fn free_space_text(scan: Option<&ScanInfo>, now: Option<u64>) -> (Option<String>, SharedString) {
+/// is available now, and the disk's total capacity. Scans that recorded no
+/// space show only live figures.
+fn free_space_text(scan: Option<&ScanInfo>, now: Option<platform::DiskSpace>) -> (Option<String>, SharedString) {
     match scan.filter(|s| s.disk_total > 0) {
         Some(s) => {
             let at_scan = format!("{} available at scan", format::bytes(s.disk_free));
+            let total = format::bytes(s.disk_total);
             let when = format::date(s.finished_at);
             match now {
-                Some(n) => (
-                    Some(format!("{at_scan} · {} now", format::bytes(n))),
-                    format!("Available on this disk when the scan ran ({when}), and right now.").into(),
+                Some(d) => (
+                    Some(format!("{at_scan} · {} now · {total} total", format::bytes(d.free))),
+                    format!("Available on this {total} disk when the scan ran ({when}), and right now.").into(),
                 ),
-                None => (Some(at_scan), format!("Available on this disk when the scan ran ({when}).").into()),
+                None => (
+                    Some(format!("{at_scan} · {total} total")),
+                    format!("Available on this {total} disk when the scan ran ({when}).").into(),
+                ),
             }
         }
-        None => (
-            now.map(|n| format!("{} available now", format::bytes(n))),
-            "Available on this disk right now. This scan didn't record available space.".into(),
-        ),
+        None => match now {
+            Some(d) if d.total > 0 => {
+                let total = format::bytes(d.total);
+                (
+                    Some(format!("{} available now · {total} total", format::bytes(d.free))),
+                    format!("Available on this {total} disk right now. This scan didn't record available space.").into(),
+                )
+            }
+            Some(d) => (
+                Some(format!("{} available now", format::bytes(d.free))),
+                "Available on this disk right now. This scan didn't record available space.".into(),
+            ),
+            None => (None, "".into()),
+        },
     }
 }
 
@@ -2060,5 +2097,28 @@ mod tests {
         assert_eq!(thumb_geom(100., 50.), (100., 100.));
         let (t, tr) = thumb_geom(100., 10_000.);
         assert!(t >= 28. && tr == 100.);
+    }
+
+    #[test]
+    fn free_space_label_includes_total() {
+        const GB: u64 = 1_000_000_000;
+        let scan = ScanInfo { disk_total: 500 * GB, disk_free: 10_700_000_000, ..Default::default() };
+        let live = platform::DiskSpace { total: 500 * GB, free: 17 * GB };
+
+        let (text, tip) = free_space_text(Some(&scan), Some(live));
+        assert_eq!(text.as_deref(), Some("10.7 GB available at scan · 17.0 GB now · 500 GB total"));
+        assert!(tip.contains("500 GB disk"), "{tip}");
+
+        let (text, tip) = free_space_text(Some(&scan), None);
+        assert_eq!(text.as_deref(), Some("10.7 GB available at scan · 500 GB total"));
+        assert!(tip.contains("500 GB disk"), "{tip}");
+
+        let old_scan = ScanInfo::default();
+        let (text, tip) = free_space_text(Some(&old_scan), Some(live));
+        assert_eq!(text.as_deref(), Some("17.0 GB available now · 500 GB total"));
+        assert!(tip.contains("500 GB disk"), "{tip}");
+
+        let (text, _) = free_space_text(None, None);
+        assert_eq!(text, None);
     }
 }

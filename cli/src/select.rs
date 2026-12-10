@@ -118,6 +118,9 @@ pub fn parse_path(raw: &str) -> Result<PathArg> {
     if raw.is_empty() {
         bail!("path is empty");
     }
+    if let Some(adb_path) = diskdiff_engine::adb::normalize(Path::new(raw)) {
+        return Ok(PathArg::Abs(adb_path));
+    }
     let p = expand_home(raw);
     Ok(if p.is_absolute() { PathArg::Abs(normalize(&p)) } else { PathArg::Rel(p) })
 }
@@ -141,6 +144,9 @@ fn expand_home(raw: &str) -> PathBuf {
 /// exists is resolved through its nearest existing ancestor, so a deleted
 /// folder still matches its old scans.
 pub fn normalize(p: &Path) -> PathBuf {
+    if let Some(adb_path) = diskdiff_engine::adb::normalize(p) {
+        return adb_path;
+    }
     let mut rest = Vec::new();
     let mut cur = p;
     loop {

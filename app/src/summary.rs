@@ -11,7 +11,7 @@
 
 use crate::diskbar::{Figures, Part, disk_bar, part_color, part_name};
 use crate::format;
-use crate::state::{AppState, location_detail, location_name, used_bytes};
+use crate::state::{AppState, location_detail_with, location_name_with, used_bytes};
 use crate::theme::{ActivePalette, Palette};
 use crate::widgets::icon;
 use diskdiff_engine::ScanInfo;
@@ -129,7 +129,7 @@ impl Render for SummaryView {
             .text_size(px(12.));
 
         if cur.temporary {
-            return panel.children(temporary(&cur, &p)).into_any_element();
+            return panel.children(temporary(&cur, &s.settings.device_names, &p)).into_any_element();
         }
         let cmp = if s.comparing() { s.compare_scan().cloned() } else { None };
         match cmp {
@@ -363,13 +363,14 @@ fn share(part: u64, whole: u64) -> String {
     if pct < 0.1 { "< 0.1".into() } else { format!("{pct:.1}") }
 }
 
-fn temporary(cur: &ScanInfo, p: &Palette) -> Vec<AnyElement> {
+fn temporary(cur: &ScanInfo, device_names: &std::collections::HashMap<String, String>, p: &Palette) -> Vec<AnyElement> {
     let root = Path::new(&cur.root);
     let head = header(p, "Temporary scan")
         .child(strong(format::date(cur.finished_at)))
         .child(dim(p, "· not part of any history, removed when you quit — “Scan and save” starts one"));
     let used = used_bytes(cur);
-    let detail = location_detail(root);
+    let detail = location_detail_with(root, device_names);
+    let hero_icon = if diskdiff_engine::adb::is_adb(root) { IconName::Smartphone } else { IconName::Folder };
     let hero = div()
         .id("summary-temp-root")
         .flex()
@@ -382,7 +383,7 @@ fn temporary(cur: &ScanInfo, p: &Palette) -> Vec<AnyElement> {
             let tip: SharedString = cur.root.clone().into();
             move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
         })
-        .child(icon(IconName::Folder, 26., p.dim))
+        .child(icon(hero_icon, 26., p.dim))
         .child(
             div()
                 .flex()
@@ -397,7 +398,7 @@ fn temporary(cur: &ScanInfo, p: &Palette) -> Vec<AnyElement> {
                         .overflow_hidden()
                         .text_ellipsis()
                         .whitespace_nowrap()
-                        .child(location_name(root)),
+                        .child(location_name_with(root, device_names)),
                 )
                 .when(!detail.is_empty(), |el| {
                     el.child(
