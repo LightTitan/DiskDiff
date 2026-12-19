@@ -89,10 +89,16 @@ fn check_path(path: &Path) -> Result<(), String> {
     }
 }
 
-struct ScanRequest {
-    path: PathBuf,
-    temporary: bool,
-    reply: std::sync::mpsc::SyncSender<Response>,
+enum ControlMsg {
+    Scan {
+        path: PathBuf,
+        temporary: bool,
+        scheduled: bool,
+        reply: std::sync::mpsc::SyncSender<Response>,
+    },
+    Reload {
+        reply: std::sync::mpsc::SyncSender<Response>,
+    },
 }
 
 /// Starts answering agents. Failing to listen only costs the agent feature,
@@ -100,19 +106,26 @@ struct ScanRequest {
 pub fn init(state: Entity<AppState>, cx: &mut App) {
     let jobs = state.read(cx).jobs.clone();
     let store = state.read(cx).store.path().to_path_buf();
-    let (tx, rx) = futures::channel::mpsc::unbounded::<ScanRequest>();
+    let (tx, rx) = futures::channel::mpsc::unbounded::<ControlMsg>();
 
     let server = diskdiff_ipc::serve(&store, move |req| match req {
         Request::Ping => {
             Response::Pong { version: env!("CARGO_PKG_VERSION").into(), protocol: diskdiff_ipc::PROTOCOL }
         }
         Request::Status => Response::Status(jobs.status()),
-        Request::Scan { path, temporary } => {
+        Request::Reload => {
+            let (reply, answer) = std::sync::mpsc::sync_channel(1);
+            if tx.unbounded_send(ControlMsg::Reload { reply }).is_err() {
+                return Response::Error { message: "DiskDiff is quitting".into() };
+            }
+            answer.recv_timeout(REPLY_TIMEOUT).unwrap_or(Response::Ok)
+        }
+        Request::Scan { path, temporary, scheduled } => {
             if let Err(message) = check_path(&path) {
                 return Response::Error { message };
             }
             let (reply, answer) = std::sync::mpsc::sync_channel(1);
-            if tx.unbounded_send(ScanRequest { path, temporary, reply }).is_err() {
+            if tx.unbounded_send(ControlMsg::Scan { path, temporary, scheduled, reply }).is_err() {
                 return Response::Error { message: "DiskDiff is quitting".into() };
             }
             answer.recv_timeout(REPLY_TIMEOUT).unwrap_or_else(|_| Response::Error {
@@ -131,9 +144,17 @@ pub fn init(state: Entity<AppState>, cx: &mut App) {
     cx.spawn(async move |cx| {
         use futures::StreamExt;
         let mut rx = rx;
-        while let Some(req) = rx.next().await {
-            let response = cx.update(|cx| start(&state, req.path, req.temporary, cx));
-            let _ = req.reply.send(response);
+        while let Some(msg) = rx.next().await {
+            match msg {
+                ControlMsg::Scan { path, temporary, scheduled, reply } => {
+                    let response = cx.update(|cx| start(&state, path, temporary, scheduled, cx));
+                    let _ = reply.send(response);
+                }
+                ControlMsg::Reload { reply } => {
+                    cx.update(|cx| state.update(cx, |s, cx| s.sync_external_changes(cx)));
+                    let _ = reply.send(Response::Ok);
+                }
+            }
         }
     })
     .detach();
@@ -144,17 +165,27 @@ pub fn shutdown() {
     SERVER.lock().take();
 }
 
-fn start(state: &Entity<AppState>, path: PathBuf, temporary: bool, cx: &mut App) -> Response {
+fn start(state: &Entity<AppState>, path: PathBuf, temporary: bool, scheduled: bool, cx: &mut App) -> Response {
+    if scheduled && !state.read(cx).settings.background_scans_enabled {
+        return Response::Error { message: "Background scans are turned off.".into() };
+    }
     let started = state.update(cx, |s, cx| {
-        let job = s.try_start_scan(path.clone(), temporary, cx)?;
-        // A saved scan adds its folder to the sidebar and shows it, as adding
-        // a location and scanning it would; a temporary one is selected when
-        // it finishes.
-        if !temporary {
-            s.set_location(path.clone(), cx);
+        if scheduled {
+            let opts = diskdiff_engine::ScanOptions { temporary: false, scheduled: true, background: true };
+            let job = s.try_start_scan_with(path.clone(), opts, true, cx)?;
+            s.notify_toast_path("Scheduled scan started", &path, cx);
+            Some(job)
+        } else {
+            let job = s.try_start_scan(path.clone(), temporary, cx)?;
+            // A saved scan adds its folder to the sidebar and shows it, as adding
+            // a location and scanning it would; a temporary one is selected when
+            // it finishes.
+            if !temporary {
+                s.set_location(path.clone(), cx);
+            }
+            s.notify_toast_path("Scan requested by an AI agent", &path, cx);
+            Some(job)
         }
-        s.notify_toast_path("Scan requested by an AI agent", &path, cx);
-        Some(job)
     });
     let Some(job) = started else {
         let status = state.read(cx).jobs.status();
@@ -163,16 +194,16 @@ fn start(state: &Entity<AppState>, path: PathBuf, temporary: bool, cx: &mut App)
             None => Response::Error { message: "another scan is running".into() },
         };
     };
-    // Don't steal focus from what the user is doing; only surface the app
-    // when its window can't be seen at all (hidden, minimized, covered).
-    // Without ignoring other apps, macOS activates it only if no other app
-    // is active.
-    let visible = cx
-        .windows()
-        .iter()
-        .any(|w| w.update(cx, |_, window, _| window.is_visible()).unwrap_or(false));
-    if !visible {
-        cx.activate(false);
+    // Scheduled scans stay completely quiet; agent-requested scans surface the
+    // app only when its window can't be seen at all.
+    if !scheduled {
+        let visible = cx
+            .windows()
+            .iter()
+            .any(|w| w.update(cx, |_, window, _| window.is_visible()).unwrap_or(false));
+        if !visible {
+            cx.activate(false);
+        }
     }
     Response::Started { job }
 }

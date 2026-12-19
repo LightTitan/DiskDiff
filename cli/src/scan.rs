@@ -90,7 +90,7 @@ pub fn run(ctx: &Ctx, path: &Path, temporary: bool, wait: u64) -> Result<Value> 
         None if ctx.config.use_app
             && matches!(ipc::request(&ctx.config.store, &Request::Ping), Ok(Response::Pong { .. })) =>
         {
-            let req = Request::Scan { path: root.clone(), temporary };
+            let req = Request::Scan { path: root.clone(), temporary, scheduled: false };
             (Runner::App, started(ipc::request(&ctx.config.store, &req)?)?)
         }
         None => (Runner::Server, start_local(ctx, &root, temporary)?),
@@ -144,7 +144,7 @@ fn app_scan(ctx: &Ctx, root: &Path, temporary: bool) -> Result<Option<u64>> {
         return Ok(None);
     }
     let store = &ctx.config.store;
-    let req = Request::Scan { path: root.to_owned(), temporary };
+    let req = Request::Scan { path: root.to_owned(), temporary, scheduled: false };
     match ipc::request(store, &req) {
         Ok(r) => return started(r).map(Some),
         Err(e) if absent(&e) => {}

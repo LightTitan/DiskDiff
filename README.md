@@ -31,9 +31,10 @@ in Terminal:
 xattr -dr com.apple.quarantine /Applications/DiskDiff.app
 ```
 
-To scan the whole disk, add DiskDiff under System Settings → Privacy & Security → Full Disk
-Access. Each release is signed ad hoc, so macOS may treat an update as a different app: if
-scans lose access after updating, remove DiskDiff from that list and add it again.
+To scan the whole disk, choose Help → Full Disk Access Settings… and drag DiskDiff from the
+small window into the list in System Settings. Each release is signed ad hoc, so macOS may treat
+an update as a different app: if scans lose access after updating, remove DiskDiff from that
+list and add it again.
 
 ### Windows
 
@@ -58,6 +59,27 @@ later) and Wayland or X11:
 
 A scan of `/` stays on the root filesystem: on btrfs and ZFS that includes `/home` and other
 subvolumes or datasets, but never other disks, network shares, snapshots or tmpfs.
+
+## Scheduled scans
+
+On macOS and Linux, **File → Scheduled Scans…** scans a location daily or weekly, even while
+DiskDiff is closed. Nothing runs until you allow background scans there. They run at low priority
+and are skipped on battery unless you turn that off. On macOS a menu bar icon shows progress while
+one runs; on Linux you get notifications. DiskDiff registers a launchd agent on macOS, and a
+systemd user timer (or a crontab entry without systemd) on Linux. Turning background scans off
+removes it.
+
+**Automatic scan cleanup**, off by default, thins out old scans. Unless you change the periods, it
+keeps every scan of the last 7 days, one per week for the 4 weeks before that and one per month for
+the 12 months before those, and deletes anything older. Scans you pin in **File → Manage Scans…**
+and the newest scan of each location are always kept. Only saved scans are deleted, never your
+files.
+
+## Android phones
+
+With [ADB](https://developer.android.com/tools/adb) installed and USB debugging allowed on the
+phone, a connected phone appears in the location menu, with its internal storage and SD card as
+separate locations. DiskDiff only reads from the phone. Phones can't be scanned on a schedule.
 
 ## Use with AI agents
 
@@ -167,8 +189,9 @@ binary started from a terminal borrows the terminal's permissions and may trigge
 prompts for Desktop, Documents and so on.
 
 Data lives in `~/Library/Application Support/app.diskdiff.native/` (`%APPDATA%\DiskDiff Native` on
-Windows, `~/.local/share/diskdiff` on Linux): `snapshots.db` and `settings.json`. While the app
-runs it also writes `snapshots.control.json`, the local endpoint agents use to request scans.
+Windows, `~/.local/share/diskdiff` on Linux): `snapshots.db`, `settings.json` and, with scheduled
+scans, `schedule-status.json`. While the app runs it also writes `snapshots.control.json`, the
+local endpoint agents use to request scans.
 
 ## How scans are stored
 
@@ -219,7 +242,7 @@ Development hooks (environment variables, see `app/src/dev.rs`):
 - `DISKDIFF_DB`: use another store. Settings then live next to it.
 - `DISKDIFF_SCREENSHOT=out.png`: save the window after 2.5 s and quit. Debug builds only.
 - `DISKDIFF_APPEARANCE=dark|light`: force the appearance.
-- `DISKDIFF_SCREEN=insights|largest|changes|manage`: open a screen.
+- `DISKDIFF_SCREEN=insights|largest|changes|manage|schedules`: open a screen.
 - `DISKDIFF_REVEAL=/abs/path`: reveal a path in the browser.
 - `DISKDIFF_KEYS="down right l"`: replay keystrokes.
 - `DISKDIFF_ACTION=diskdiff::About`: dispatch an action by name, e.g. a menu command.

@@ -552,6 +552,93 @@ pub fn never_fetch_cloud_files() {
 #[cfg(not(target_os = "macos"))]
 pub fn never_fetch_cloud_files() {}
 
+/// Lowers this process's CPU and disk I/O priority so a scheduled background
+/// scan yields to foreground apps (Time Machine–style throttling on macOS,
+/// idle I/O class + nice 19 on Linux). Best-effort; errors are ignored.
+#[cfg(target_os = "macos")]
+pub fn enter_background_priority() {
+    unsafe extern "C" {
+        fn setiopolicy_np(iotype: i32, scope: i32, policy: i32) -> i32;
+    }
+    const IOPOL_TYPE_DISK: i32 = 0;
+    const IOPOL_SCOPE_PROCESS: i32 = 0;
+    const IOPOL_THROTTLE: i32 = 3;
+    const PRIO_DARWIN_PROCESS: libc::c_int = 4;
+    const PRIO_DARWIN_BG: libc::c_int = 0x1000;
+    unsafe {
+        let _ = setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_PROCESS, IOPOL_THROTTLE);
+        let _ = libc::setpriority(PRIO_DARWIN_PROCESS, 0, PRIO_DARWIN_BG);
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn enter_background_priority() {
+    const IOPRIO_WHO_PROCESS: libc::c_int = 1;
+    const IOPRIO_CLASS_IDLE: libc::c_int = 3;
+    const IOPRIO_CLASS_SHIFT: libc::c_int = 13;
+    unsafe {
+        let _ = libc::setpriority(libc::PRIO_PROCESS, 0, 19);
+        let _ = libc::syscall(
+            libc::SYS_ioprio_set,
+            IOPRIO_WHO_PROCESS,
+            0 as libc::c_int,
+            IOPRIO_CLASS_IDLE << IOPRIO_CLASS_SHIFT,
+        );
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub fn enter_background_priority() {}
+
+/// Whether the machine is currently running on battery power. `None` when
+/// unknown or on desktops without battery reporting.
+#[cfg(target_os = "macos")]
+pub fn on_battery() -> Option<bool> {
+    let out = std::process::Command::new("pmset").args(["-g", "ps"]).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    if text.contains("Battery Power") {
+        Some(true)
+    } else if text.contains("AC Power") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn on_battery() -> Option<bool> {
+    let entries = std::fs::read_dir("/sys/class/power_supply").ok()?;
+    let mut saw_battery = false;
+    let mut discharging = false;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        let kind = std::fs::read_to_string(p.join("type")).unwrap_or_default();
+        match kind.trim() {
+            "Mains" => {
+                if std::fs::read_to_string(p.join("online")).unwrap_or_default().trim() == "1" {
+                    return Some(false);
+                }
+            }
+            "Battery" => {
+                saw_battery = true;
+                if std::fs::read_to_string(p.join("status")).unwrap_or_default().trim() == "Discharging" {
+                    discharging = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    saw_battery.then_some(discharging)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub fn on_battery() -> Option<bool> {
+    None
+}
+
 /// macOS: whether this process has Full Disk Access. Probed by reading a file
 /// only readable with it. Elsewhere: true.
 #[cfg(target_os = "macos")]

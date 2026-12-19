@@ -185,7 +185,13 @@ fn is_volume_root(root: &str) -> bool {
 }
 
 /// Earlier saved scans of the same root, newest first.
-fn history<'a>(scans: &'a [ScanInfo], current: &ScanInfo, limit: usize) -> Vec<&'a ScanInfo> {
+///
+/// When there are more scans than `limit` (e.g. daily scheduled scans), taking
+/// only the `limit` most recent would cap lookback to `limit` days — shorter
+/// than `stale_after` (30 days), breaking "Untouched" suggestions. Instead we
+/// keep the newest scan, a checkpoint at or just beyond `stale_after`, the
+/// oldest scan, and evenly spread checkpoints across the full span.
+fn history<'a>(scans: &'a [ScanInfo], current: &ScanInfo, limit: usize, stale_after: i64) -> Vec<&'a ScanInfo> {
     let mut h: Vec<&ScanInfo> = scans
         .iter()
         .filter(|s| {
@@ -196,8 +202,39 @@ fn history<'a>(scans: &'a [ScanInfo], current: &ScanInfo, limit: usize) -> Vec<&
         })
         .collect();
     h.sort_by_key(|s| Reverse((s.started_at, s.id)));
-    h.truncate(limit);
-    h
+    if h.len() <= limit || limit == 0 {
+        h.truncate(limit);
+        return h;
+    }
+    // Always include newest (0), oldest (len - 1), and the newest scan old
+    // enough to cross `stale_after` (if any), then fill remaining slots evenly.
+    let mut picked = vec![false; h.len()];
+    let mut count = 0usize;
+    let pick = |picked: &mut [bool], count: &mut usize, ix: usize| {
+        if !picked[ix] && *count < limit {
+            picked[ix] = true;
+            *count += 1;
+        }
+    };
+    pick(&mut picked, &mut count, 0);
+    if let Some(stale_ix) = h.iter().position(|s| current.finished_at - s.finished_at >= stale_after) {
+        pick(&mut picked, &mut count, stale_ix);
+    }
+    pick(&mut picked, &mut count, h.len() - 1);
+    // Spread remaining slots across the full index range.
+    let slots = limit.saturating_sub(count);
+    for k in 1..=slots {
+        let ix = (k * (h.len() - 1)) / (slots + 1);
+        pick(&mut picked, &mut count, ix);
+    }
+    // If collisions left unused slots, fill from newest outward.
+    for ix in 0..h.len() {
+        if count >= limit {
+            break;
+        }
+        pick(&mut picked, &mut count, ix);
+    }
+    h.into_iter().enumerate().filter_map(|(i, s)| picked[i].then_some(s)).collect()
 }
 
 struct Candidate {
@@ -217,7 +254,7 @@ pub fn suggestions(store: &Store, scans: &[ScanInfo], current: &ScanInfo) -> Res
 }
 
 pub fn suggestions_with(store: &Store, scans: &[ScanInfo], current: &ScanInfo, opts: &Options) -> Result<Vec<Finding>> {
-    let hist = history(scans, current, opts.history_limit);
+    let hist = history(scans, current, opts.history_limit, opts.stale_after);
     let volume_root = is_volume_root(&current.root);
     let walk_min = opts.min_size.min(opts.dup_min_size);
     let mut findings: Vec<Finding> = Vec::new();
@@ -875,6 +912,37 @@ mod tests {
         assert!(ch.added >= 400_000 && ch.removed >= 500_000);
         // Sorted by |delta|.
         assert!(ch.changes.windows(2).all(|w| w[0].delta().unsigned_abs() >= w[1].delta().unsigned_abs()));
+    }
+
+    #[test]
+    fn untouched_works_with_forty_daily_scans() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("r");
+        write(&root.join("Archive/old.bin"), 250_000);
+        write(&root.join("Active/log.txt"), 50_000);
+        let store = Store::open(&tmp.path().join("db.sqlite")).unwrap();
+        let base = scan_at(&store, &root);
+        // Simulate 40 daily scans where Archive never changes and history_limit is 24.
+        let t0 = 1_800_000_000i64;
+        let scans: Vec<ScanInfo> = (0..40)
+            .map(|d| ScanInfo {
+                id: d + 1,
+                started_at: t0 + d * DAY,
+                finished_at: t0 + d * DAY + 5,
+                ..base.clone()
+            })
+            .collect();
+        let cur = scans.last().unwrap();
+        let mut o = opts();
+        o.stale_after = 30 * DAY;
+        o.history_limit = 24;
+        let f = suggestions_with(&store, &scans, cur, &o).unwrap();
+        let root = crate::platform::canonical_root(&root);
+        let stale: Vec<_> = f.iter().filter(|x| x.kind == FindingKind::Untouched).collect();
+        assert!(
+            stale.iter().any(|x| x.path == root.join("Archive")),
+            "Archive should be flagged untouched across 40 daily scans: {f:#?}"
+        );
     }
 }
 

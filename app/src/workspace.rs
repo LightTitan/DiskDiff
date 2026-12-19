@@ -6,6 +6,7 @@ use crate::format;
 use crate::graph::GraphView;
 use crate::insights::InsightsView;
 use crate::manage::ManageView;
+use crate::schedules_view::SchedulesView;
 use crate::state::{AppState, Screen, SortKey, location_detail_with, location_name_with};
 use crate::summary::SummaryView;
 use crate::theme::{ActivePalette, Palette};
@@ -29,6 +30,7 @@ pub struct Workspace {
     sidebar: Entity<crate::sidebar::Sidebar>,
     insights: Entity<InsightsView>,
     manage: Entity<ManageView>,
+    schedules: Entity<SchedulesView>,
     toast_shown: Option<u64>,
 }
 
@@ -58,6 +60,7 @@ impl Workspace {
                 this.state.update(cx, |s, cx| {
                     s.check_access(cx);
                     s.refresh_adb_devices(cx);
+                    s.sync_external_changes(cx);
                 });
             }
         })
@@ -69,6 +72,7 @@ impl Workspace {
             sidebar: cx.new(|cx| crate::sidebar::Sidebar::new(state.clone(), cx)),
             insights: cx.new(|cx| InsightsView::new(state.clone(), window, cx)),
             manage: cx.new(|cx| ManageView::new(state.clone(), window, cx)),
+            schedules: cx.new(|cx| SchedulesView::new(state.clone(), window, cx)),
             state,
             toast_shown: None,
         }
@@ -122,14 +126,15 @@ impl Workspace {
                         .flex_col()
                         .gap(px(3.))
                         .child(div().font_weight(FontWeight::SEMIBOLD).child("Grant Full Disk Access"))
-                        .child(div().text_size(px(12.)).text_color(p.dim).child(
-                            "macOS is hiding protected folders from DiskDiff, so totals read low. Turn on DiskDiff in Privacy & Security → Full Disk Access, then relaunch.",
-                        )),
+                        .child(div().text_size(px(12.)).text_color(p.dim).child(if crate::access_panel::can_drag() {
+                            "Protected folders are hidden, so totals read low. Drag DiskDiff into the list in System Settings, then relaunch."
+                        } else {
+                            "Protected folders are hidden, so totals read low. Turn on DiskDiff in System Settings, then relaunch."
+                        })),
                 )
                 .child(
                     Button::new("fda-open").primary().small().label("Open System Settings").on_click(move |_, _, cx| {
-                        cx.open_url("x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles");
-                        let _ = &state;
+                        crate::access_panel::open_settings(&state, cx);
                     }),
                 )
                 .child(Button::new("fda-recheck").small().label("Re-check").on_click(move |_, _, cx| {
@@ -153,7 +158,7 @@ impl Workspace {
         let sort_el = self.sort_control(p, sort, descending, comparing, cx);
         let more_el = self.more_menu(cx.entity(), cx);
         let s = self.state.read(cx);
-        let scanning = s.job.is_some();
+        let scanning = s.is_scanning();
         let cur_temp = s.current_scan().is_some_and(|c| c.temporary);
         let location = s.location.clone();
         let primary_label = if scanning {
@@ -199,6 +204,11 @@ impl Workspace {
             .child(primary)
             .child(location_el)
             .when_some(s.job.as_ref(), |el, job| el.child(scan_pill(job, s.location_name(&job.root), p, state.clone())))
+            .when(s.job.is_none(), |el| {
+                el.when_some(s.external_scan.as_ref(), |el, ext| {
+                    el.child(external_scan_pill(ext, s.location_name(&ext.root), p, state.clone()))
+                })
+            })
             .child(div().flex_1().min_w(px(8.)))
             .child(
                 div().flex().items_center().gap(px(6.)).child(div().text_size(px(11.)).text_color(p.dim).child("Graph")).child(
@@ -287,7 +297,7 @@ impl Workspace {
             .icon(Icon::new(if is_phone { IconName::Smartphone } else { IconName::HardDrive }))
             .label(label)
             .tooltip(tooltip)
-            .disabled(s.job.is_some())
+            .disabled(s.is_scanning())
             .dropdown_menu(move |menu, _, _| {
                 let mut menu = menu.min_w(px(260.)).max_w(px(400.));
                 if let Some((id, root)) = &temp {
@@ -409,7 +419,7 @@ impl Workspace {
 
     fn more_menu(&self, entity: Entity<Self>, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let s = self.state.read(cx);
-        let scanning = s.job.is_some();
+        let scanning = s.is_scanning();
         let deep = s.settings.deep_activity;
         let state = self.state.clone();
         Button::new("more")
@@ -421,11 +431,22 @@ impl Workspace {
                 let e1 = entity.clone();
                 let s1 = state.clone();
                 let s2 = state.clone();
+                let s3 = state.clone();
                 menu.item(
                     PopupMenuItem::new("Temporary scan…")
                         .icon(Icon::new(IconName::FolderSearch))
                         .disabled(scanning)
                         .on_click(move |_, _, cx| e1.update(cx, |this, cx| this.pick_folder(true, cx))),
+                )
+                .item(
+                    PopupMenuItem::new("Scheduled scans…")
+                        .icon(Icon::new(IconName::RefreshCw))
+                        .on_click(move |_, _, cx| {
+                            s3.update(cx, |s, cx| {
+                                s.show_schedules = true;
+                                cx.notify();
+                            })
+                        }),
                 )
                 .item(
                     PopupMenuItem::new("Manage scans…").icon(Icon::new(IconName::Database)).on_click(move |_, _, cx| {
@@ -599,12 +620,77 @@ fn scan_pill(job: &crate::state::ScanJob, name: String, p: &Palette, state: Enti
         }))
 }
 
+fn external_scan_pill(
+    ext: &crate::schedule::ExternalScan,
+    name: String,
+    p: &Palette,
+    state: Entity<AppState>,
+) -> impl IntoElement {
+    let cell = |text: String, w: f32| {
+        div()
+            .w(px(w))
+            .flex()
+            .justify_end()
+            .font_features(FontFeatures(std::sync::Arc::new(vec![("tnum".into(), 1)])))
+            .child(text)
+    };
+    let status = if ext.cancelling {
+        "Cancelling…"
+    } else if ext.saving {
+        "Saving…"
+    } else {
+        "Scheduled scan"
+    };
+    div()
+        .flex_1()
+        .min_w(px(260.))
+        .max_w(px(640.))
+        .h(px(30.))
+        .px(px(10.))
+        .flex()
+        .items_center()
+        .gap(px(10.))
+        .rounded(px(8.))
+        .border_1()
+        .border_color(p.border)
+        .bg(p.control)
+        .text_size(px(12.))
+        .text_color(p.dim)
+        .child(crate::widgets::spinner(p.accent, 14.))
+        .child(
+            div()
+                .max_w(px(140.))
+                .overflow_hidden()
+                .text_ellipsis()
+                .whitespace_nowrap()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(p.text)
+                .child(name),
+        )
+        .child(cell(format!("{} folders", format::count(ext.dirs)), 104.))
+        .child(cell(format!("{} files", format::count(ext.files)), 104.))
+        .child(cell(format::bytes(ext.bytes), 70.))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_size(px(11.))
+                .child(status),
+        )
+        .child(icon_button("cancel-ext-scan", IconName::CircleX, "Cancel scheduled scan", move |_, cx| {
+            state.update(cx, |s, cx| s.cancel_scan(cx))
+        }))
+}
+
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = cx.palette();
         let s = self.state.read(cx);
         let screen = s.screen;
         let show_manage = s.show_manage;
+        let show_schedules = s.show_schedules;
         let banner = s.banner.clone();
         let has_scan = s.current_scan().is_some();
         // A first scan shows live in the browser before anything is saved.
@@ -681,6 +767,7 @@ impl Render for Workspace {
             .children(self.access_prompt(&p, cx))
             .child(main)
             .when(show_manage, |el| el.child(self.manage.clone()))
+            .when(show_schedules, |el| el.child(self.schedules.clone()))
             .children(self.toast(&p, cx))
     }
 }

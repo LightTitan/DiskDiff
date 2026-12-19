@@ -111,11 +111,25 @@ struct Ctx<'a> {
     largest_floor: AtomicU64,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ScanOptions {
+    pub temporary: bool,
+    /// Mark the saved scan as created by the scheduler.
+    pub scheduled: bool,
+    /// Low-impact background scan: caps worker threads to 2 instead of saturating I/O.
+    pub background: bool,
+}
+
 /// Scans `root` and saves it as a new scan. Blocks until done; run it on a
 /// background thread and poll `progress`.
 pub fn scan(store: &Store, root: &Path, temporary: bool, progress: &Progress) -> Result<ScanOutcome> {
+    scan_with(store, root, ScanOptions { temporary, scheduled: false, background: false }, progress)
+}
+
+/// Like [`scan`], with explicit [`ScanOptions`].
+pub fn scan_with(store: &Store, root: &Path, opts: ScanOptions, progress: &Progress) -> Result<ScanOutcome> {
     if let Some(target) = crate::adb::parse(root) {
-        return crate::adb::scan(store, &target, temporary, progress);
+        return crate::adb::scan(store, &target, opts.temporary, progress);
     }
     let t0 = std::time::Instant::now();
     let started_at = now();
@@ -163,8 +177,13 @@ pub fn scan(store: &Store, root: &Path, temporary: bool, progress: &Progress) ->
         use std::os::unix::fs::MetadataExt;
         ctx.seen_dirs[(md.ino() % 64) as usize].lock().insert((md.dev(), md.ino()));
     }
+    let threads = if opts.background {
+        2
+    } else {
+        std::thread::available_parallelism().map_or(8, |n| n.get()).clamp(4, 12) + 4
+    };
     let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(std::thread::available_parallelism().map_or(8, |n| n.get()).clamp(4, 12) + 4)
+        .num_threads(threads)
         .stack_size(8 << 20)
         .thread_name(|i| format!("scan-{i}"))
         .build()?;
@@ -190,7 +209,8 @@ pub fn scan(store: &Store, root: &Path, temporary: bool, progress: &Progress) ->
         disk_free: disk.free,
         unreadable: progress.unreadable.load(Relaxed),
         full_access: platform::has_full_access(),
-        temporary,
+        temporary: opts.temporary,
+        scheduled: opts.scheduled,
         largest,
     })?;
     Ok(ScanOutcome { scan_id, nodes_added, bytes_added, seconds: t0.elapsed().as_secs_f64() })
@@ -360,8 +380,18 @@ pub fn spawn_scan(
     temporary: bool,
     progress: Arc<Progress>,
 ) -> std::thread::JoinHandle<Result<ScanOutcome>> {
+    spawn_scan_with(store, root, ScanOptions { temporary, scheduled: false, background: false }, progress)
+}
+
+/// Runs a scan with explicit [`ScanOptions`] on its own thread.
+pub fn spawn_scan_with(
+    store: Arc<Store>,
+    root: PathBuf,
+    opts: ScanOptions,
+    progress: Arc<Progress>,
+) -> std::thread::JoinHandle<Result<ScanOutcome>> {
     std::thread::Builder::new()
         .name("scan".into())
-        .spawn(move || scan(&store, &root, temporary, &progress))
+        .spawn(move || scan_with(&store, &root, opts, &progress))
         .expect("spawn scan thread")
 }

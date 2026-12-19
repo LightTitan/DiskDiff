@@ -4,8 +4,9 @@
 //! Views hold an `Entity<AppState>`, read it in `render`, and call its methods
 //! to change it; every change ends in `cx.notify()` so observers re-render.
 
-use crate::settings::Settings;
-use diskdiff_engine::{Progress, ScanInfo, Store, adb, query};
+use crate::schedule::{self, BackendStatus, ExternalScan};
+use crate::settings::{LocationSchedule, RetentionSettings, ScanNotify, ScheduleStatus, Settings};
+use diskdiff_engine::{Progress, PruneOutcome, PrunePlan, RetentionPolicy, ScanInfo, ScanOptions, Store, adb, query};
 use gpui_kit::*;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -47,6 +48,30 @@ pub enum Screen {
     Insights(InsightsTab),
 }
 
+/// Time window displayed on the scan graph.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GraphRange {
+    Days30,
+    Days90,
+    Year1,
+    #[default]
+    All,
+}
+
+impl GraphRange {
+    pub const ALL: [GraphRange; 4] = [GraphRange::Days30, GraphRange::Days90, GraphRange::Year1, GraphRange::All];
+
+    pub fn seconds(self) -> Option<i64> {
+        const DAY: i64 = 86_400;
+        match self {
+            GraphRange::Days30 => Some(30 * DAY),
+            GraphRange::Days90 => Some(90 * DAY),
+            GraphRange::Year1 => Some(365 * DAY),
+            GraphRange::All => None,
+        }
+    }
+}
+
 pub struct ScanJob {
     /// Identifies the scan to agents asking for its status (see `control`).
     pub id: u64,
@@ -76,8 +101,12 @@ pub struct AppState {
     pub current: Option<i64>,
     pub compare: Option<i64>,
     pub job: Option<ScanJob>,
+    /// Live state of an out-of-process scheduled scan, if one was already
+    /// running when the user opened DiskDiff.
+    pub external_scan: Option<ExternalScan>,
     pub sort: SortKey,
     pub descending: bool,
+    pub graph_range: GraphRange,
     pub screen: Screen,
     pub toast: Option<Toast>,
     /// A request for the browser to reveal a path; the counter makes repeated
@@ -87,6 +116,9 @@ pub struct AppState {
     pub data_version: u64,
     pub banner: Option<SharedString>,
     pub show_manage: bool,
+    pub show_schedules: bool,
+    pub schedule_status: ScheduleStatus,
+    pub scheduler_backend: BackendStatus,
     /// Full Disk Access as last checked; `None` until the first check.
     pub full_access: Option<bool>,
     pub access_prompt_dismissed: bool,
@@ -99,6 +131,7 @@ pub struct AppState {
     /// The running and last finished scan as agents see them; read off the
     /// main thread by the control server.
     pub jobs: crate::control::Jobs,
+    last_signature: Option<(u64, i64, u64)>,
     counter: u64,
     next_job: u64,
 }
@@ -106,6 +139,8 @@ pub struct AppState {
 impl AppState {
     pub fn new(store: Arc<Store>, cx: &mut Context<Self>) -> Self {
         let settings = Settings::load();
+        let schedule_status = ScheduleStatus::load();
+        let scheduler_backend = schedule::query_os_scheduler(&settings);
         let mut s = AppState {
             store,
             location: None,
@@ -114,20 +149,26 @@ impl AppState {
             current: None,
             compare: None,
             job: None,
+            external_scan: schedule::read_external_scan(),
             sort: SortKey::Size,
             descending: true,
+            graph_range: GraphRange::All,
             screen: Screen::Files,
             toast: None,
             reveal: None,
             data_version: 0,
             banner: None,
             show_manage: false,
+            show_schedules: false,
+            schedule_status,
+            scheduler_backend,
             full_access: None,
             access_prompt_dismissed: false,
             adb_devices: Vec::new(),
             adb_available: None,
             adb_refreshing: false,
             jobs: Default::default(),
+            last_signature: None,
             counter: 0,
             next_job: 0,
         };
@@ -152,7 +193,45 @@ impl AppState {
         s.check_access(cx);
         s.refresh_adb_devices(cx);
         s.seed_favorites();
+        s.watch_external_scan(cx);
+        if schedule::needs_refresh(&s.settings) {
+            s.sync_scheduler(cx);
+        }
         s
+    }
+
+    /// True when either an in-app scan or a headless scheduled scan is running.
+    pub fn is_scanning(&self) -> bool {
+        self.job.is_some() || self.external_scan.is_some()
+    }
+
+    /// Lightly watches for a headless scheduled scan so opening DiskDiff
+    /// mid-scan shows live progress + Cancel and auto-reloads when it finishes.
+    fn watch_external_scan(&self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                let fast = this
+                    .read_with(cx, |s, _| s.external_scan.is_some())
+                    .unwrap_or(false);
+                let delay = if fast { Duration::from_millis(500) } else { Duration::from_secs(2) };
+                cx.background_executor().timer(delay).await;
+                let ext = cx.background_executor().spawn(async { schedule::read_external_scan() }).await;
+                let alive = this.update(cx, |s, cx| {
+                    let was_active = s.external_scan.is_some();
+                    let changed = s.external_scan != ext;
+                    s.external_scan = ext;
+                    if was_active && s.external_scan.is_none() {
+                        s.sync_external_changes(cx);
+                    } else if changed {
+                        cx.notify();
+                    }
+                });
+                if alive.is_err() {
+                    return;
+                }
+            }
+        })
+        .detach();
     }
 
     /// First run with the sidebar: start from Finder's usual favorites.
@@ -223,8 +302,24 @@ impl AppState {
 
     fn reload_scans(&mut self) {
         match self.store.scans() {
-            Ok(v) => self.scans = v,
+            Ok(v) => {
+                self.scans = v;
+                self.last_signature = self.store.signature().ok();
+            }
             Err(e) => self.banner = Some(format!("Could not read the scan history: {e}").into()),
+        }
+    }
+
+    /// Cheap check for scans written or pruned by another process (CLI or
+    /// background scheduler). Called on window activation and IPC Reload.
+    pub fn sync_external_changes(&mut self, cx: &mut Context<Self>) {
+        self.schedule_status = ScheduleStatus::load();
+        if let Ok(sig) = self.store.signature()
+            && self.last_signature != Some(sig)
+        {
+            self.after_store_change(cx);
+        } else {
+            cx.notify();
         }
     }
 
@@ -314,13 +409,163 @@ impl AppState {
 
     pub fn forget_location(&mut self, loc: &Path, cx: &mut Context<Self>) {
         self.settings.locations.retain(|l| l != loc);
+        let removed_schedule = self.settings.schedules.remove(loc).is_some();
         if self.location.as_deref() == Some(loc) {
             self.location = self.settings.locations.first().cloned();
             self.settings.location = self.location.clone();
             self.select_newest();
         }
         self.settings.save();
+        if removed_schedule && self.settings.background_scans_enabled {
+            self.sync_scheduler(cx);
+        }
         cx.notify();
+    }
+
+    pub fn set_graph_range(&mut self, range: GraphRange, cx: &mut Context<Self>) {
+        if self.graph_range != range {
+            self.graph_range = range;
+            cx.notify();
+        }
+    }
+
+    pub fn set_pinned(&mut self, id: i64, pinned: bool, cx: &mut Context<Self>) {
+        match self.store.set_pinned(id, pinned) {
+            Ok(()) => {
+                if let Some(s) = self.scans.iter_mut().find(|s| s.id == id) {
+                    s.pinned = pinned;
+                }
+                self.last_signature = self.store.signature().ok();
+                self.data_version += 1;
+                cx.notify();
+            }
+            Err(e) => self.notify_toast("Couldn’t update pin", Some(e.to_string().into()), cx),
+        }
+    }
+
+    pub fn set_schedule(&mut self, root: PathBuf, sched: LocationSchedule, cx: &mut Context<Self>) {
+        let mut updated = self.settings.clone();
+        if sched.cadence.is_enabled() {
+            updated.schedules.insert(root, sched);
+        } else {
+            updated.schedules.remove(&root);
+        }
+        if self.save_schedule_settings(updated, cx) {
+            if self.settings.background_scans_enabled {
+                self.sync_scheduler(cx);
+            } else {
+                self.scheduler_backend = schedule::query_os_scheduler(&self.settings);
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn set_background_scans_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        let mut updated = self.settings.clone();
+        updated.background_scans_enabled = enabled;
+        if self.save_schedule_settings(updated, cx) {
+            self.sync_scheduler(cx);
+        }
+        cx.notify();
+    }
+
+    fn save_schedule_settings(&mut self, updated: Settings, cx: &mut Context<Self>) -> bool {
+        match updated.try_save() {
+            Ok(()) => {
+                self.settings = updated;
+                true
+            }
+            Err(e) => {
+                self.notify_toast("Couldn’t save background scan settings", Some(format!("{e:#}").into()), cx);
+                false
+            }
+        }
+    }
+
+    pub fn set_skip_on_battery(&mut self, skip: bool, cx: &mut Context<Self>) {
+        self.settings.skip_on_battery = skip;
+        self.settings.save();
+        cx.notify();
+    }
+
+    pub fn set_show_scan_menubar_icon(&mut self, show: bool, cx: &mut Context<Self>) {
+        self.settings.show_scan_menubar_icon = show;
+        self.settings.save();
+        cx.notify();
+    }
+
+    pub fn set_scan_notifications(&mut self, mode: ScanNotify, cx: &mut Context<Self>) {
+        self.settings.scan_notifications = mode;
+        self.settings.save();
+        cx.notify();
+    }
+
+    pub fn set_retention(&mut self, retention: RetentionSettings, cx: &mut Context<Self>) {
+        let previous = std::mem::replace(&mut self.settings.retention, retention);
+        if let Err(e) = self.settings.try_save() {
+            self.settings.retention = previous;
+            self.notify_toast("Couldn’t save cleanup settings", Some(format!("{e:#}").into()), cx);
+        }
+        cx.notify();
+    }
+
+    pub fn refresh_schedule_status(&mut self, cx: &mut Context<Self>) {
+        self.schedule_status = ScheduleStatus::load();
+        self.scheduler_backend = schedule::query_os_scheduler(&self.settings);
+        cx.notify();
+    }
+
+    fn sync_scheduler(&mut self, cx: &mut Context<Self>) {
+        match schedule::sync_os_scheduler(&self.settings) {
+            Ok(st) => {
+                self.scheduler_backend = st;
+                self.settings.scheduler_executable = schedule::scheduler_executable().ok();
+                self.settings.save();
+            }
+            Err(e) => {
+                self.scheduler_backend = schedule::query_os_scheduler(&self.settings);
+                self.scheduler_backend.detail = format!("{e:#}");
+                self.notify_toast("Couldn’t update background schedule", Some(format!("{e:#}").into()), cx);
+            }
+        }
+    }
+
+    /// Runs automatic cleanup after a saved scan, or applies a confirmed manual preview.
+    pub fn run_retention(
+        &mut self,
+        confirmed: Option<PrunePlan>,
+        cx: &mut Context<Self>,
+    ) -> Task<anyhow::Result<PruneOutcome>> {
+        let store = self.store.clone();
+        let policy: RetentionPolicy = self.settings.retention.into();
+        let manual = confirmed.is_some();
+        let now = schedule::now_unix();
+        let bg = cx.background_executor().spawn(async move {
+            match confirmed {
+                Some(plan) => store.prune_confirmed(policy, now, &plan),
+                None => store.prune_automatically(now, || Settings::load().retention.into()),
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            let result = bg.await;
+            let _ = this.update(cx, |this, cx| match &result {
+                Ok(out) => {
+                    if out.deleted_scans > 0 {
+                        this.schedule_status.last_pruned_at = Some(now);
+                        this.schedule_status.last_pruned_count = out.deleted_scans;
+                        this.schedule_status.save();
+                        this.after_store_change(cx);
+                    }
+                }
+                Err(e) => {
+                    if manual {
+                        this.after_store_change(cx);
+                    }
+                    this.notify_toast("Scan cleanup stopped", Some(format!("{e:#}").into()), cx);
+                }
+            });
+            result
+        })
     }
 
     pub fn set_sort(&mut self, sort: SortKey, cx: &mut Context<Self>) {
@@ -398,16 +643,29 @@ impl AppState {
     /// Like [`start_scan`](Self::start_scan) but quiet when a scan is already
     /// running: returns the new scan's job id, or `None` if busy.
     pub fn try_start_scan(&mut self, root: PathBuf, temporary: bool, cx: &mut Context<Self>) -> Option<u64> {
-        if self.job.is_some() {
+        self.try_start_scan_with(root, ScanOptions { temporary, scheduled: false, background: false }, false, cx)
+    }
+
+    /// Starts a scan with explicit [`ScanOptions`]. When `quiet` is true (a
+    /// scheduled background scan), the user's current location/selection is
+    /// left undisturbed if they are looking at another location.
+    pub fn try_start_scan_with(
+        &mut self,
+        root: PathBuf,
+        opts: ScanOptions,
+        quiet: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<u64> {
+        if self.is_scanning() {
             return None;
         }
         self.banner = None;
         self.next_job += 1;
         let id = self.next_job;
         let progress = Arc::new(Progress::default());
-        let handle = diskdiff_engine::scan::spawn_scan(self.store.clone(), root.clone(), temporary, progress.clone());
+        let handle = diskdiff_engine::scan::spawn_scan_with(self.store.clone(), root.clone(), opts, progress.clone());
         self.job = Some(ScanJob { id, root: root.clone(), progress: progress.clone() });
-        self.jobs.started(id, root.clone(), temporary, progress);
+        self.jobs.started(id, root.clone(), opts.temporary, progress);
         cx.notify();
         cx.spawn(async move |this, cx| {
             while !handle.is_finished() {
@@ -417,7 +675,7 @@ impl AppState {
                 }
             }
             let result = handle.join().unwrap_or_else(|_| Err(anyhow::anyhow!("the scanner crashed")));
-            let _ = this.update(cx, |this, cx| this.finish_scan(root, temporary, result, cx));
+            let _ = this.update(cx, |this, cx| this.finish_scan(root, opts, quiet, result, cx));
         })
         .detach();
         Some(id)
@@ -426,10 +684,12 @@ impl AppState {
     fn finish_scan(
         &mut self,
         root: PathBuf,
-        temporary: bool,
+        opts: ScanOptions,
+        quiet: bool,
         result: anyhow::Result<diskdiff_engine::ScanOutcome>,
         cx: &mut Context<Self>,
     ) {
+        let temporary = opts.temporary;
         let cancelled = self.job.as_ref().is_some_and(|j| j.progress.cancelled());
         let id = self.job.take().map_or(0, |j| j.id);
         self.jobs.finished(diskdiff_ipc::FinishedJob {
@@ -455,18 +715,43 @@ impl AppState {
                 } else if !self.settings.locations.contains(&root) {
                     self.settings.locations.push(root.clone());
                 }
+                if opts.scheduled {
+                    let now = schedule::now_unix();
+                    let rec = self.schedule_status.runs.entry(root.clone()).or_default();
+                    rec.last_attempt_at = Some(now);
+                    rec.last_success_at = Some(now);
+                    rec.ok = true;
+                    rec.message = "Completed".into();
+                    self.schedule_status.save();
+                }
                 self.reload_scans();
                 self.data_version += 1;
-                self.location = Some(root.clone());
-                if !temporary {
-                    self.settings.location = Some(root);
-                    self.settings.save();
+                let same_location = self.location.as_ref() == Some(&root) || self.location.is_none();
+                if !quiet || same_location {
+                    self.location = Some(root.clone());
+                    if !temporary {
+                        self.settings.location = Some(root);
+                        self.settings.save();
+                    }
+                    self.current = Some(out.scan_id);
+                    self.compare = self.default_compare();
                 }
-                self.current = Some(out.scan_id);
-                self.compare = self.default_compare();
+                if !temporary && !cancelled && self.settings.retention.enabled {
+                    self.run_retention(None, cx).detach();
+                }
             }
             Err(_) if cancelled => {}
-            Err(e) => self.banner = Some(format!("Scan failed: {e}").into()),
+            Err(e) => {
+                if opts.scheduled {
+                    let rec = self.schedule_status.runs.entry(root).or_default();
+                    rec.last_attempt_at = Some(schedule::now_unix());
+                    rec.ok = false;
+                    rec.message = format!("Failed: {e}");
+                    self.schedule_status.save();
+                } else {
+                    self.banner = Some(format!("Scan failed: {e}").into());
+                }
+            }
         }
         cx.notify();
     }
@@ -474,6 +759,10 @@ impl AppState {
     pub fn cancel_scan(&mut self, cx: &mut Context<Self>) {
         if let Some(job) = &self.job {
             job.progress.cancel();
+            cx.notify();
+        } else if let Some(ext) = &mut self.external_scan {
+            ext.cancelling = true;
+            schedule::cancel_external_scan();
             cx.notify();
         }
     }

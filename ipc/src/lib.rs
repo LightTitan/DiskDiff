@@ -45,16 +45,26 @@ pub enum Request {
     Ping,
     /// Start scanning `path`. A temporary scan replaces the previous temporary
     /// one and is discarded when the app quits; a saved one joins that
-    /// location's history. Answered with `Started`, `Busy` or `Error`.
-    Scan { path: PathBuf, temporary: bool },
+    /// location's history. `scheduled` runs quietly in background priority
+    /// without stealing focus or switching locations. Answered with `Started`,
+    /// `Busy` or `Error`.
+    Scan {
+        path: PathBuf,
+        temporary: bool,
+        #[serde(default)]
+        scheduled: bool,
+    },
     /// The running scan, if any, and the last finished one.
     Status,
+    /// Ask the running app to reload its scan history after an external write.
+    Reload,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum Response {
     Pong { version: String, protocol: u32 },
+    Ok,
     /// The scan started; `job` identifies it in later [`JobStatus`] answers.
     Started { job: u64 },
     /// Another scan is running; try again once it has finished.
@@ -260,6 +270,7 @@ mod tests {
             Request::Scan { path, .. } if path == Path::new("/nope") => Response::Error { message: "no".into() },
             Request::Scan { .. } => Response::Started { job: 7 },
             Request::Status => Response::Status(JobStatus::default()),
+            Request::Reload => Response::Ok,
         })
         .unwrap();
         assert!(endpoint_path(&store).exists());
@@ -268,10 +279,11 @@ mod tests {
             Response::Pong { version: "test".into(), protocol: PROTOCOL }
         );
         assert_eq!(
-            request(&store, &Request::Scan { path: "/Project".into(), temporary: true }).unwrap(),
+            request(&store, &Request::Scan { path: "/Project".into(), temporary: true, scheduled: false }).unwrap(),
             Response::Started { job: 7 }
         );
         assert_eq!(request(&store, &Request::Status).unwrap(), Response::Status(JobStatus::default()));
+        assert_eq!(request(&store, &Request::Reload).unwrap(), Response::Ok);
 
         // A request with the wrong token is refused.
         let ep = read_endpoint(&endpoint_path(&store)).unwrap();

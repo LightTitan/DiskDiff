@@ -72,12 +72,13 @@ impl RenderOnce for IconButton {
 
 /// A compact segmented control. `enabled[i] == false` greys out segment i.
 pub fn segmented(
-    id: &'static str,
+    id: impl Into<SharedString>,
     labels: &[&'static str],
     selected: usize,
     enabled: &[bool],
     on_select: impl Fn(usize, &mut App) + 'static,
 ) -> impl IntoElement {
+    let id = id.into();
     let on_select = std::rc::Rc::new(on_select);
     let labels: Vec<&'static str> = labels.to_vec();
     let enabled = enabled.to_vec();
@@ -86,7 +87,7 @@ pub fn segmented(
 
 #[derive(IntoElement)]
 struct Segmented {
-    id: &'static str,
+    id: SharedString,
     labels: Vec<&'static str>,
     selected: usize,
     enabled: Vec<bool>,

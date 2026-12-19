@@ -28,6 +28,10 @@ pub fn hooks<V: 'static>(window: WindowHandle<V>, state: Entity<AppState>, cx: &
                 s.show_manage = true;
                 cx.notify();
             }
+            "schedules" => {
+                s.show_schedules = true;
+                cx.notify();
+            }
             _ => {}
         });
     }

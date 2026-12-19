@@ -8,9 +8,11 @@ pub mod moves;
 pub mod node;
 pub mod platform;
 pub mod query;
+pub mod retention;
 pub mod scan;
 pub mod store;
 
 pub use query::{Change, Item, Listing, Moved, Status};
-pub use scan::{Progress, ScanOutcome};
+pub use retention::{PruneOutcome, PrunePlan, RetentionPolicy};
+pub use scan::{Progress, ScanOptions, ScanOutcome};
 pub use store::{LargeFile, ScanInfo, Store, StoreStats};

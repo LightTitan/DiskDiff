@@ -469,6 +469,8 @@ mod tests {
             added_bytes: 0,
             full_access: true,
             temporary: false,
+            pinned: false,
+            scheduled: false,
             note: String::new(),
         }
     }

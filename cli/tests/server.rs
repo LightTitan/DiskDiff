@@ -428,6 +428,7 @@ fn run_scan_through_the_app() {
                     error: None,
                 }),
             }),
+            ipc::Request::Reload => ipc::Response::Ok,
         }
     })
     .unwrap();
@@ -440,7 +441,7 @@ fn run_scan_through_the_app() {
     assert!(r["hint"].as_str().unwrap().contains("scan_status"));
     assert_eq!(
         asked.lock().unwrap()[0],
-        ipc::Request::Scan { path: diskdiff_engine::platform::canonical_root(&root), temporary: true }
+        ipc::Request::Scan { path: diskdiff_engine::platform::canonical_root(&root), temporary: true, scheduled: false }
     );
 
     let st = ok(&c, "scan_status", json!({}));

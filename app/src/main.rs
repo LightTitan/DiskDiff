@@ -1,6 +1,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 //! DiskDiff: a disk analyzer that shows how folder sizes change between scans.
 
+mod access_panel;
 mod browser;
 mod control;
 mod dev;
@@ -10,10 +11,13 @@ mod graph;
 mod insights;
 mod manage;
 mod menus;
+mod schedule;
+mod schedules_view;
 mod services;
 mod settings;
 mod sidebar;
 mod state;
+mod status_bar;
 mod summary;
 mod theme;
 mod widgets;
@@ -24,6 +28,14 @@ use gpui_kit::*;
 use std::sync::Arc;
 
 fn main() {
+    // Headless scheduled scan mode: runs before GPUI initializes so no Dock
+    // icon or window appears, while still inheriting DiskDiff.app's Full Disk
+    // Access on macOS.
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == schedule::FLAG_SCHEDULED_SCAN) {
+        std::process::exit(schedule::run_headless(&args));
+    }
+
     application().with_assets(assets::AllAssets).run(|cx| {
         init(cx);
         theme::init(cx);

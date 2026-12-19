@@ -41,6 +41,7 @@ actions!(
         TemporaryScan,
         AddLocation,
         ManageScans,
+        ScheduledScans,
         CancelScan,
         CloseWindow,
         Undo,
@@ -116,9 +117,8 @@ pub fn init(state: Entity<AppState>, cx: &mut App) {
     cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
     cx.on_action(|_: &ShowAll, cx| cx.unhide_other_apps());
     cx.on_action(|_: &BringAllToFront, cx| cx.activate(true));
-    cx.on_action(|_: &OpenPrivacySettings, cx| {
-        cx.open_url("x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")
-    });
+    let state2 = state.clone();
+    cx.on_action(move |_: &OpenPrivacySettings, cx| crate::access_panel::open_settings(&state2, cx));
     cx.on_action(|_: &CloseWindow, cx| with_window(cx, |w, _| w.remove_window()));
     cx.on_action(|_: &Minimize, cx| with_window(cx, |w, _| w.minimize_window()));
     cx.on_action(|_: &Zoom, cx| with_window(cx, |w, _| w.zoom_window()));
@@ -142,6 +142,11 @@ pub fn init(state: Entity<AppState>, cx: &mut App) {
         cx.notify();
     });
     cx.on_action(move |_: &ManageScans, cx| f(cx));
+    let f = on(|s, cx| {
+        s.show_schedules = true;
+        cx.notify();
+    });
+    cx.on_action(move |_: &ScheduledScans, cx| f(cx));
     let f = on(|s, cx| s.set_screen(Screen::Files, cx));
     cx.on_action(move |_: &ShowFiles, cx| f(cx));
     let f = on(|s, cx| s.set_screen(Screen::Insights(InsightsTab::Suggestions), cx));
@@ -198,7 +203,7 @@ pub fn init(state: Entity<AppState>, cx: &mut App) {
     set_menus(initial, cx);
     cx.observe(&state, move |state, cx| {
         let s = state.read(cx);
-        let key = (s.sort, s.descending, s.settings.graph_free, s.settings.deep_activity, s.screen, s.job.is_some(), s.location.is_some(), s.settings.show_sidebar, s.current.is_some());
+        let key = (s.sort, s.descending, s.settings.graph_free, s.settings.deep_activity, s.screen, s.is_scanning(), s.location.is_some(), s.settings.show_sidebar, s.current.is_some());
         if last != Some(key) {
             last = Some(key);
             let next = menus(s);
@@ -250,7 +255,7 @@ fn set_menus(menus: Vec<Menu>, cx: &mut App) {
 
 fn menus(s: &AppState) -> Vec<Menu> {
     let mac = cfg!(target_os = "macos");
-    let scanning = s.job.is_some();
+    let scanning = s.is_scanning();
     let screen = s.screen;
     let mut menus = Vec::new();
     if mac {
@@ -275,6 +280,7 @@ fn menus(s: &AppState) -> Vec<Menu> {
             MenuItem::separator(),
             MenuItem::action("Add to Sidebar", browser::AddToSidebar),
             MenuItem::separator(),
+            MenuItem::action("Scheduled Scans…", ScheduledScans),
             MenuItem::action("Manage Scans…", ManageScans),
             MenuItem::action(format!("Show Database in {}", file_manager_title()), ShowDatabase),
             MenuItem::separator(),

@@ -11,14 +11,15 @@
 //! scan owned exclusively, never to the size of the tree.
 
 use crate::node::{self, Hash, Node};
+use crate::retention::{PruneOutcome, PrunePlan, RetentionPolicy, plan_prune};
 use anyhow::{Context, Result, bail};
 use parking_lot::Mutex;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 
 #[derive(Clone, Debug, Default)]
 pub struct ScanInfo {
@@ -43,6 +44,10 @@ pub struct ScanInfo {
     pub full_access: bool,
     /// A one-off scan, not part of any history; deleted on the next launch.
     pub temporary: bool,
+    /// Protected from automatic retention pruning.
+    pub pinned: bool,
+    /// Created by the background scheduler rather than a manual click.
+    pub scheduled: bool,
     pub note: String,
 }
 
@@ -88,11 +93,16 @@ pub struct Store {
 impl Store {
     /// Opens the store as the app does: temporary scans left over from an
     /// earlier session are deleted, since they only live for one session.
+    /// If another process (e.g. a background scheduled scan) currently holds
+    /// the write lock, startup still succeeds and leaves cleanup for later.
     pub fn open(path: &Path) -> Result<Store> {
         let store = Store::open_shared(path)?;
-        let leftovers = store.temporary_ids()?;
-        if !leftovers.is_empty() {
-            store.delete_scans(&leftovers)?;
+        if let Ok(leftovers) = store.temporary_ids()
+            && !leftovers.is_empty()
+        {
+            if let Err(e) = store.delete_scans(&leftovers) {
+                eprintln!("diskdiff: deferred temporary scan cleanup: {e:#}");
+            }
         }
         Ok(store)
     }
@@ -128,10 +138,14 @@ impl Store {
     }
 
     pub fn scans(&self) -> Result<Vec<ScanInfo>> {
-        let conn = self.conn.lock();
+        Self::read_scans(&self.conn.lock())
+    }
+
+    fn read_scans(conn: &Connection) -> Result<Vec<ScanInfo>> {
         let mut st = conn.prepare(
             "SELECT id, root, started_at, finished_at, root_hash, size, files, dirs, disk_total, disk_free,
-                    unreadable, added_bytes, full_access, temporary, note FROM scans ORDER BY started_at, id",
+                    unreadable, added_bytes, full_access, temporary, pinned, scheduled, note
+             FROM scans ORDER BY started_at, id",
         )?;
         let rows = st.query_map([], |r| {
             let h: Vec<u8> = r.get(4)?;
@@ -150,10 +164,29 @@ impl Store {
                 added_bytes: r.get::<_, i64>(11)? as u64,
                 full_access: r.get(12)?,
                 temporary: r.get(13)?,
-                note: r.get(14)?,
+                pinned: r.get(14)?,
+                scheduled: r.get(15)?,
+                note: r.get(16)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Cheap read-only fingerprint of the `scans` table so a running GUI can
+    /// notice scans added or deleted by another process (CLI / scheduler).
+    pub fn signature(&self) -> Result<(u64, i64, u64)> {
+        let conn = self.conn.lock();
+        let (count, max_id, pinned): (i64, i64, i64) = conn.query_row(
+            "SELECT count(*), coalesce(max(id), 0), coalesce(sum(pinned), 0) FROM scans",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        Ok((count as u64, max_id, pinned as u64))
+    }
+
+    pub fn set_pinned(&self, scan: i64, pinned: bool) -> Result<()> {
+        self.conn.lock().execute("UPDATE scans SET pinned = ?2 WHERE id = ?1", params![scan, pinned])?;
+        Ok(())
     }
 
     pub fn largest_files(&self, scan: i64) -> Result<Vec<LargeFile>> {
@@ -215,6 +248,54 @@ impl Store {
     pub fn delete_scans(&self, ids: &[i64]) -> Result<u64> {
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
+        let freed = Self::release_scans(&tx, ids)?;
+        tx.commit()?;
+        self.reclaim_scan_space(&conn);
+        Ok(freed)
+    }
+
+    /// Runs automatic cleanup if it is still enabled when the database is ready to write.
+    pub fn prune_automatically(&self, now: i64, read_policy: impl FnOnce() -> RetentionPolicy) -> Result<PruneOutcome> {
+        self.apply_retention(
+            now,
+            || {
+                let policy = read_policy();
+                policy.enabled.then_some(policy)
+            },
+            None,
+        )
+    }
+
+    /// Applies the policy only if the deletion plan still matches the user's preview.
+    pub fn prune_confirmed(&self, policy: RetentionPolicy, now: i64, confirmed: &PrunePlan) -> Result<PruneOutcome> {
+        self.apply_retention(now, || Some(policy), Some(confirmed))
+    }
+
+    fn apply_retention(
+        &self,
+        now: i64,
+        read_policy: impl FnOnce() -> Option<RetentionPolicy>,
+        confirmed: Option<&PrunePlan>,
+    ) -> Result<PruneOutcome> {
+        let mut conn = self.conn.lock();
+        // Read pins, scan history, and the current automatic setting after taking
+        // the write lock so they cannot go stale while cleanup waits to write.
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let Some(policy) = read_policy() else { return Ok(PruneOutcome::default()) };
+        let plan = plan_prune(&Self::read_scans(&tx)?, &policy, now);
+        if confirmed.is_some_and(|expected| expected != &plan) {
+            bail!("Scan history changed. Review the updated cleanup preview and try again.");
+        }
+        if plan.delete.is_empty() {
+            return Ok(PruneOutcome::default());
+        }
+        let freed_nodes = Self::release_scans(&tx, &plan.delete)?;
+        tx.commit()?;
+        self.reclaim_scan_space(&conn);
+        Ok(PruneOutcome { deleted_scans: plan.delete.len(), freed_nodes })
+    }
+
+    fn release_scans(tx: &Transaction<'_>, ids: &[i64]) -> Result<u64> {
         let mut freed = 0u64;
         {
             let mut get_root = tx.prepare("SELECT root_hash FROM scans WHERE id = ?1")?;
@@ -239,12 +320,14 @@ impl Store {
                 }
             }
         }
-        tx.commit()?;
+        Ok(freed)
+    }
+
+    fn reclaim_scan_space(&self, conn: &Connection) {
         self.cache.lock().clear();
         // Hand the freed pages back to the file system a slice at a time; the
         // rest is reused by later scans either way.
         let _ = conn.execute_batch("PRAGMA incremental_vacuum(20000)");
-        Ok(freed)
     }
 
     /// Bytes deleting this scan would free: the nodes reachable only through it.
@@ -330,20 +413,42 @@ fn migrate(conn: &Connection) -> Result<()> {
              added_bytes INTEGER NOT NULL DEFAULT 0,
              full_access INTEGER NOT NULL DEFAULT 1,
              temporary INTEGER NOT NULL DEFAULT 0,
+             pinned INTEGER NOT NULL DEFAULT 0,
+             scheduled INTEGER NOT NULL DEFAULT 0,
              note TEXT NOT NULL DEFAULT '',
              largest BLOB
          );",
     )?;
-    let v: Option<String> =
-        conn.query_row("SELECT value FROM meta WHERE key = 'schema'", [], |r| r.get(0)).optional()?;
-    match v.map(|s| s.parse::<i64>().unwrap_or(0)) {
+    // Only an upgrade takes the write lock: a running scan holds it, and that
+    // mustn't keep others from opening the store.
+    if schema_version(conn)? == Some(SCHEMA_VERSION) {
+        return Ok(());
+    }
+    // One transaction, so an interrupted upgrade leaves the old schema intact.
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    // Read again: another process may have upgraded it while we waited.
+    match schema_version(&tx)? {
         None => {
-            conn.execute("INSERT INTO meta (key, value) VALUES ('schema', ?1)", [SCHEMA_VERSION.to_string()])?;
+            tx.execute("INSERT INTO meta (key, value) VALUES ('schema', ?1)", [SCHEMA_VERSION.to_string()])?;
+        }
+        Some(1) => {
+            tx.execute_batch(
+                "ALTER TABLE scans ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0;
+                 ALTER TABLE scans ADD COLUMN scheduled INTEGER NOT NULL DEFAULT 0;
+                 UPDATE meta SET value = '2' WHERE key = 'schema';",
+            )?;
         }
         Some(SCHEMA_VERSION) => {}
         Some(other) => bail!("snapshot store has schema {other}, this build understands {SCHEMA_VERSION}"),
     }
+    tx.commit()?;
     Ok(())
+}
+
+fn schema_version(conn: &Connection) -> Result<Option<i64>> {
+    let v: Option<String> =
+        conn.query_row("SELECT value FROM meta WHERE key = 'schema'", [], |r| r.get(0)).optional()?;
+    Ok(v.map(|s| s.parse().unwrap_or(0)))
 }
 
 /// Writes one scan's nodes inside a single transaction, so a cancelled or
@@ -365,6 +470,7 @@ pub(crate) struct NewScan {
     pub unreadable: u64,
     pub full_access: bool,
     pub temporary: bool,
+    pub scheduled: bool,
     pub largest: Vec<LargeFile>,
 }
 
@@ -398,8 +504,8 @@ impl NodeWriter {
         let largest = node::compress(&encode_largest(&scan.largest));
         self.conn.execute(
             "INSERT INTO scans (root, started_at, finished_at, root_hash, size, files, dirs, disk_total,
-                                disk_free, unreadable, added_bytes, full_access, largest, temporary)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                                disk_free, unreadable, added_bytes, full_access, largest, temporary, scheduled)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
             params![
                 scan.root,
                 scan.started_at,
@@ -415,6 +521,7 @@ impl NodeWriter {
                 scan.full_access,
                 largest,
                 scan.temporary,
+                scan.scheduled,
             ],
         )?;
         let id = self.conn.last_insert_rowid();
@@ -491,7 +598,7 @@ impl NodeCache {
 
 #[cfg(test)]
 mod tests {
-    use super::LargeFile;
+    use super::{LargeFile, RetentionPolicy, Store, plan_prune};
     use std::path::Path;
 
     #[test]
@@ -502,5 +609,121 @@ mod tests {
         // The text form matters too: it's shown, written to JSON and compared.
         let other = if cfg!(windows) { '/' } else { '\\' };
         assert!(!abs.to_string_lossy().contains(other), "{}", abs.display());
+    }
+
+    #[test]
+    fn cleanup_respects_opt_in_and_rejects_a_changed_preview() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("Project");
+        std::fs::create_dir(&root).unwrap();
+        let file = root.join("notes.txt");
+        std::fs::write(&file, "Notes").unwrap();
+        let store = Store::open(&tmp.path().join("scans.db")).unwrap();
+        let now = 1_800_000_000i64;
+        let [old, other_old, newest] = [500, 499, 1].map(|age| {
+            let id = crate::scan::scan(&store, &root, false, &crate::Progress::default()).unwrap().scan_id;
+            let at = now - age * 86_400;
+            store.conn.lock()
+                .execute(
+                    "UPDATE scans SET started_at = ?2, finished_at = ?2 WHERE id = ?1",
+                    rusqlite::params![id, at],
+                )
+                .unwrap();
+            id
+        });
+
+        let policy = RetentionPolicy::default();
+        let plan = plan_prune(&store.scans().unwrap(), &policy, now);
+        assert_eq!(plan.delete, [old, other_old]);
+        assert_eq!(store.prune_automatically(now, || policy).unwrap().deleted_scans, 0);
+
+        store.set_pinned(old, true).unwrap();
+        assert!(store.prune_confirmed(policy, now, &plan).is_err());
+        assert_eq!(store.scans().unwrap().len(), 3);
+
+        let updated_plan = plan_prune(&store.scans().unwrap(), &policy, now);
+        assert_eq!(updated_plan.delete, [other_old]);
+        assert_eq!(store.prune_confirmed(policy, now, &updated_plan).unwrap().deleted_scans, 1);
+        assert_eq!(store.scans().unwrap().len(), 2);
+        store.set_pinned(old, false).unwrap();
+        let enabled = RetentionPolicy { enabled: true, ..policy };
+        assert_eq!(store.prune_automatically(now, || enabled).unwrap().deleted_scans, 1);
+        let remaining = store.scans().unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, newest);
+        assert_eq!(std::fs::read_to_string(file).unwrap(), "Notes");
+    }
+
+    /// Builds a v1 store by hand, without `pinned` or `scheduled`.
+    fn v1_store(db: &Path) -> rusqlite::Connection {
+        let conn = rusqlite::Connection::open(db).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+                 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 INSERT INTO meta (key, value) VALUES ('schema', '1');
+                 CREATE TABLE nodes (id INTEGER PRIMARY KEY, hash BLOB NOT NULL UNIQUE, refs INTEGER NOT NULL, data BLOB NOT NULL);
+                 CREATE TABLE scans (
+                     id INTEGER PRIMARY KEY, root TEXT NOT NULL, started_at INTEGER NOT NULL, finished_at INTEGER NOT NULL,
+                     root_hash BLOB NOT NULL, size INTEGER NOT NULL, files INTEGER NOT NULL, dirs INTEGER NOT NULL,
+                     disk_total INTEGER NOT NULL, disk_free INTEGER NOT NULL, unreadable INTEGER NOT NULL DEFAULT 0,
+                     added_bytes INTEGER NOT NULL DEFAULT 0, full_access INTEGER NOT NULL DEFAULT 1,
+                     temporary INTEGER NOT NULL DEFAULT 0, note TEXT NOT NULL DEFAULT '', largest BLOB
+                 );
+                 INSERT INTO scans (root, started_at, finished_at, root_hash, size, files, dirs, disk_total, disk_free)
+                 VALUES ('/Project', 100, 105, X'00000000000000000000000000000000', 42, 1, 0, 1000, 500);",
+        )
+        .unwrap();
+        conn
+    }
+
+    #[test]
+    fn interrupted_upgrade_leaves_the_old_schema_and_can_be_retried() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("v1.db");
+        let conn = v1_store(&db);
+        // Makes the upgrade fail halfway, after `pinned` was added.
+        conn.execute_batch("ALTER TABLE scans ADD COLUMN scheduled INTEGER NOT NULL DEFAULT 0").unwrap();
+        assert!(Store::open(&db).is_err());
+        assert!(conn.prepare("SELECT pinned FROM scans").is_err(), "the half-done upgrade was kept");
+
+        conn.execute_batch("ALTER TABLE scans DROP COLUMN scheduled").unwrap();
+        assert_eq!(Store::open(&db).unwrap().scans().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn several_processes_can_upgrade_at_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        for round in 0..10 {
+            let db = tmp.path().join(format!("v1-{round}.db"));
+            drop(v1_store(&db));
+            let start = std::sync::Barrier::new(4);
+            std::thread::scope(|s| {
+                for _ in 0..4 {
+                    s.spawn(|| {
+                        start.wait();
+                        assert_eq!(Store::open_shared(&db).unwrap().scans().unwrap().len(), 1);
+                    });
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn migrates_v1_schema_and_tracks_pinned_and_signature() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("v1.db");
+        drop(v1_store(&db));
+        let store = super::Store::open(&db).unwrap();
+        let scans = store.scans().unwrap();
+        assert_eq!(scans.len(), 1);
+        assert!(!scans[0].pinned);
+        assert!(!scans[0].scheduled);
+        let sig1 = store.signature().unwrap();
+        assert_eq!(sig1, (1, scans[0].id, 0));
+
+        store.set_pinned(scans[0].id, true).unwrap();
+        let scans = store.scans().unwrap();
+        assert!(scans[0].pinned);
+        assert_eq!(store.signature().unwrap(), (1, scans[0].id, 1));
     }
 }

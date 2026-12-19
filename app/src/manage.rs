@@ -5,12 +5,14 @@
 //! `state.show_manage` is set. Closes with ×, Escape, or a click outside.
 
 use crate::format;
+use crate::schedule;
 use crate::state::{AppState, file_manager};
 use crate::theme::{ActivePalette, Palette};
 use crate::widgets::{icon, icon_button, spinner};
-use diskdiff_engine::ScanInfo;
+use diskdiff_engine::{RetentionPolicy, ScanInfo, retention};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Disableable, Icon, Sizable};
@@ -18,6 +20,11 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+/// Number of newest scans whose exclusive size is computed automatically on open;
+/// older rows remain instant and can be calculated on demand.
+const EAGER_FREES_CAP: usize = 50;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Confirm {
@@ -46,12 +53,15 @@ pub struct ManageView {
     open: bool,
     collapsed: HashSet<PathBuf>,
     selected: BTreeSet<i64>,
+    /// Last clicked `(group_root, row_index)` for Shift-click range selection.
+    last_clicked: Option<(PathBuf, usize)>,
     confirm: Option<Confirm>,
     busy: Option<Busy>,
     /// Bytes deleting each scan would free, filled in lazily.
     /// `None` when it could not be worked out.
     frees: HashMap<i64, Option<u64>>,
     frees_version: Option<u64>,
+    compute_all_frees: bool,
     db_bytes: Option<u64>,
     stats_version: Option<u64>,
     note: Option<SharedString>,
@@ -76,10 +86,12 @@ impl ManageView {
             open: false,
             collapsed: HashSet::new(),
             selected: BTreeSet::new(),
+            last_clicked: None,
             confirm: None,
             busy: None,
             frees: HashMap::new(),
             frees_version: None,
+            compute_all_frees: false,
             db_bytes: None,
             stats_version: None,
             note: None,
@@ -122,10 +134,22 @@ impl ManageView {
 
     /// Refreshes the database size and the per-scan "frees" figures when the
     /// stored data changed since they were computed.
+    ///
+    /// Computes newest scans first, caps eager work at [`EAGER_FREES_CAP`]
+    /// unless the user asked for all, and batches UI notifications so hundreds
+    /// of scans never trigger $O(N^2)$ re-renders.
     fn refresh(&mut self, cx: &mut Context<Self>) {
-        let (version, store, ids) = {
+        let (version, store, mut ids) = {
             let s = self.state.read(cx);
-            (s.data_version, s.store.clone(), s.scans.iter().filter(|x| !x.temporary).map(|x| x.id).collect::<Vec<_>>())
+            let mut list: Vec<(i64, i64)> = s
+                .scans
+                .iter()
+                .filter(|x| !x.temporary)
+                .map(|x| (x.started_at, x.id))
+                .collect();
+            list.sort_by_key(|x| std::cmp::Reverse(*x));
+            let ids: Vec<i64> = list.into_iter().map(|(_, id)| id).collect();
+            (s.data_version, s.store.clone(), ids)
         };
         if self.stats_version != Some(version) {
             self.stats_version = Some(version);
@@ -134,23 +158,43 @@ impl ManageView {
         if self.frees_version != Some(version) {
             self.frees_version = Some(version);
             self.frees.clear();
-            // One scan at a time, each on the background executor, so the
-            // figures appear as they are ready.
+            if !self.compute_all_frees && ids.len() > EAGER_FREES_CAP {
+                ids.truncate(EAGER_FREES_CAP);
+            }
             let task = cx.spawn(async move |this, cx| {
+                let mut batch: Vec<(i64, Option<u64>)> = Vec::new();
+                let mut last_flush = Instant::now();
                 for id in ids {
                     let store = store.clone();
                     let bytes = cx.background_executor().spawn(async move { store.exclusive_bytes(id) }).await;
-                    let alive = this.update(cx, |this, cx| {
-                        if this.frees_version != Some(version) {
-                            return false;
+                    batch.push((id, bytes.ok()));
+                    if batch.len() >= 8 || last_flush.elapsed() >= Duration::from_millis(150) {
+                        let flush = std::mem::take(&mut batch);
+                        last_flush = Instant::now();
+                        let alive = this.update(cx, |this, cx| {
+                            if this.frees_version != Some(version) {
+                                return false;
+                            }
+                            for (id, b) in flush {
+                                this.frees.insert(id, b);
+                            }
+                            cx.notify();
+                            true
+                        });
+                        if !matches!(alive, Ok(true)) {
+                            return;
                         }
-                        this.frees.insert(id, bytes.ok());
-                        cx.notify();
-                        true
-                    });
-                    if !matches!(alive, Ok(true)) {
-                        return;
                     }
+                }
+                if !batch.is_empty() {
+                    let _ = this.update(cx, |this, cx| {
+                        if this.frees_version == Some(version) {
+                            for (id, b) in batch {
+                                this.frees.insert(id, b);
+                            }
+                            cx.notify();
+                        }
+                    });
                 }
             });
             self._tasks.push(task);
@@ -247,6 +291,39 @@ impl ManageView {
         }
         cx.notify();
     }
+
+    fn toggle_row(&mut self, root: PathBuf, row_ix: usize, group_ids: &[i64], shift: bool, cx: &mut Context<Self>) {
+        if shift
+            && let Some((last_root, last_ix)) = &self.last_clicked
+            && *last_root == root
+        {
+            let (lo, hi) = ((*last_ix).min(row_ix), (*last_ix).max(row_ix));
+            for &id in &group_ids[lo..=hi.min(group_ids.len().saturating_sub(1))] {
+                self.selected.insert(id);
+            }
+            if self.confirm == Some(Confirm::Bulk) {
+                self.confirm = None;
+            }
+            self.last_clicked = Some((root, row_ix));
+            cx.notify();
+            return;
+        }
+        if let Some(&id) = group_ids.get(row_ix) {
+            self.last_clicked = Some((root, row_ix));
+            self.toggle(id, cx);
+        }
+    }
+
+    fn select_ids(&mut self, ids: Vec<i64>, label: &str, cx: &mut Context<Self>) {
+        self.selected = ids.into_iter().collect();
+        self.confirm = None;
+        self.note = if self.selected.is_empty() {
+            Some(format!("No scans matched “{label}”").into())
+        } else {
+            None
+        };
+        cx.notify();
+    }
 }
 
 impl Render for ManageView {
@@ -300,6 +377,107 @@ impl Render for ManageView {
                         if existing.len() == 1 { "" } else { "s" }
                     )))
                     .child(div().flex_1())
+                    .when(!existing.is_empty(), |el| {
+                        let this = cx.entity();
+                        let state = self.state.clone();
+                        el.child(
+                            Button::new("manage-quick-select")
+                                .small()
+                                .label("Quick select")
+                                .dropdown_menu(move |menu, _, _| {
+                                    let t1 = this.clone();
+                                    let s1 = state.clone();
+                                    let t2 = this.clone();
+                                    let s2 = state.clone();
+                                    let t3 = this.clone();
+                                    let s3 = state.clone();
+                                    let t4 = this.clone();
+                                    let s4 = state.clone();
+                                    menu.item(PopupMenuItem::new("What smart cleanup would remove").on_click(
+                                        move |_, _, cx| {
+                                            let ids = {
+                                                let s = s1.read(cx);
+                                                let policy = RetentionPolicy::from(s.settings.retention);
+                                                retention::plan_prune(&s.scans, &policy, schedule::now_unix()).delete
+                                            };
+                                            t1.update(cx, |v, cx| v.select_ids(ids, "smart cleanup", cx));
+                                        },
+                                    ))
+                                    .item(PopupMenuItem::new("Older than 30 days (unpinned)").on_click(
+                                        move |_, _, cx| {
+                                            let cutoff = schedule::now_unix() - 30 * 86_400;
+                                            let ids: Vec<i64> = s2
+                                                .read(cx)
+                                                .scans
+                                                .iter()
+                                                .filter(|x| !x.temporary && !x.pinned && x.finished_at < cutoff)
+                                                .map(|x| x.id)
+                                                .collect();
+                                            t2.update(cx, |v, cx| v.select_ids(ids, "older than 30 days", cx));
+                                        },
+                                    ))
+                                    .item(PopupMenuItem::new("Older than 90 days (unpinned)").on_click(
+                                        move |_, _, cx| {
+                                            let cutoff = schedule::now_unix() - 90 * 86_400;
+                                            let ids: Vec<i64> = s3
+                                                .read(cx)
+                                                .scans
+                                                .iter()
+                                                .filter(|x| !x.temporary && !x.pinned && x.finished_at < cutoff)
+                                                .map(|x| x.id)
+                                                .collect();
+                                            t3.update(cx, |v, cx| v.select_ids(ids, "older than 90 days", cx));
+                                        },
+                                    ))
+                                    .separator()
+                                    .item(PopupMenuItem::new("All unpinned except latest per location").on_click(
+                                        move |_, _, cx| {
+                                            let ids = {
+                                                let s = s4.read(cx);
+                                                let mut newest: HashMap<&str, (i64, i64)> = HashMap::new();
+                                                for x in s.scans.iter().filter(|x| !x.temporary) {
+                                                    let key = (x.finished_at, x.id);
+                                                    newest
+                                                        .entry(x.root.as_str())
+                                                        .and_modify(|cur| {
+                                                            if key > *cur {
+                                                                *cur = key;
+                                                            }
+                                                        })
+                                                        .or_insert(key);
+                                                }
+                                                s.scans
+                                                    .iter()
+                                                    .filter(|x| {
+                                                        !x.temporary
+                                                            && !x.pinned
+                                                            && newest.get(x.root.as_str()).is_none_or(|&(_, id)| id != x.id)
+                                                    })
+                                                    .map(|x| x.id)
+                                                    .collect::<Vec<_>>()
+                                            };
+                                            t4.update(cx, |v, cx| v.select_ids(ids, "all unpinned except latest", cx));
+                                        },
+                                    ))
+                                }),
+                        )
+                    })
+                    .child(
+                        Button::new("manage-schedules")
+                            .small()
+                            .ghost()
+                            .label("Schedules…")
+                            .on_click({
+                                let state = self.state.clone();
+                                move |_, _, cx| {
+                                    state.update(cx, |s, cx| {
+                                        s.show_manage = false;
+                                        s.show_schedules = true;
+                                        cx.notify();
+                                    });
+                                }
+                            }),
+                    )
                     .child(icon_button("manage-close", IconName::X, "Close", {
                         let this = cx.entity();
                         move |window, cx| this.update(cx, |this, cx| this.close(window, cx))
@@ -343,7 +521,7 @@ const COL_SIZE: f32 = 86.;
 const COL_COUNTS: f32 = 150.;
 const COL_TIME: f32 = 64.;
 const COL_FREES: f32 = 86.;
-const COL_ACTION: f32 = 128.;
+const COL_ACTION: f32 = 156.;
 
 impl ManageView {
     fn list(&self, p: &Palette, groups: &[Group], cx: &mut Context<Self>) -> impl IntoElement {
@@ -432,9 +610,19 @@ impl ManageView {
 
         let mut el = div().flex().flex_col().child(header);
         if open {
+            let group_ids: Vec<i64> = g.scans.iter().map(|s| s.id).collect();
             el = el.child(self.table_header(p, gi, g, cx));
-            for scan in &g.scans {
-                el = el.child(self.row(p, scan, current == Some(scan.id), compare == Some(scan.id), cx));
+            for (ri, scan) in g.scans.iter().enumerate() {
+                el = el.child(self.row(
+                    p,
+                    &g.root,
+                    ri,
+                    &group_ids,
+                    scan,
+                    current == Some(scan.id),
+                    compare == Some(scan.id),
+                    cx,
+                ));
             }
         }
         el.into_any_element()
@@ -497,12 +685,25 @@ impl ManageView {
             .child(div().w(px(COL_ACTION)).flex_shrink_0())
     }
 
-    fn row(&self, p: &Palette, s: &ScanInfo, is_current: bool, is_compare: bool, cx: &mut Context<Self>) -> impl IntoElement {
+    #[allow(clippy::too_many_arguments)]
+    fn row(
+        &self,
+        p: &Palette,
+        root: &PathBuf,
+        row_ix: usize,
+        group_ids: &[i64],
+        s: &ScanInfo,
+        is_current: bool,
+        is_compare: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let id = s.id;
+        let pinned = s.pinned;
         let picked = self.selected.contains(&id);
         let confirming = self.confirm == Some(Confirm::Row(id));
         let busy = self.busy.is_some();
         let frees = self.frees.get(&id).copied();
+        let over_cap = !self.compute_all_frees && frees.is_none() && self.frees.len() >= EAGER_FREES_CAP;
         let tint = if is_current { Some(p.accent_tint.opacity(0.5)) } else { None };
         let hover = if is_current { p.accent_tint } else { p.row_hover };
 
@@ -512,6 +713,12 @@ impl ManageView {
         }
         if is_compare {
             flags = flags.child(tag(p.new, p.new.opacity(0.14), "Compared"));
+        }
+        if pinned {
+            flags = flags.child(tag(p.down, p.down.opacity(0.14), "Pinned"));
+        }
+        if s.scheduled {
+            flags = flags.child(tag(p.dim, p.control, "Scheduled"));
         }
         if !s.full_access {
             flags = flags.child(
@@ -540,6 +747,17 @@ impl ManageView {
         }
 
         let cell = |w: f32| div().w(px(w)).flex_shrink_0().flex().justify_end();
+        let state_pin = self.state.clone();
+        let pin_btn = icon_button(
+            SharedString::from(format!("pin-{id}")),
+            if pinned { IconName::StarOff } else { IconName::Star },
+            if pinned {
+                "Unpin scan (allows automatic cleanup to remove it)"
+            } else {
+                "Pin scan to keep it during automatic cleanup"
+            },
+            move |_, cx| state_pin.update(cx, |s, cx| s.set_pinned(id, !pinned, cx)),
+        );
         let delete = if confirming {
             Button::new(SharedString::from(format!("delete-{id}")))
                 .small()
@@ -560,6 +778,11 @@ impl ManageView {
                 }))
         };
 
+        let root_click = root.clone();
+        let ids_click = group_ids.to_vec();
+        let root_chk = root.clone();
+        let ids_chk = group_ids.to_vec();
+
         div()
             .id(SharedString::from(format!("scan-{id}")))
             .mx(px(8.))
@@ -573,12 +796,16 @@ impl ManageView {
             .cursor_default()
             .when_some(tint, |el, t| el.bg(t))
             .hover(move |st| st.bg(hover))
-            .on_click(cx.listener(move |this, _, _, cx| this.toggle(id, cx)))
+            .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+                this.toggle_row(root_click.clone(), row_ix, &ids_click, ev.modifiers().shift, cx);
+            }))
             .child(checkbox(
                 p,
                 SharedString::from(format!("pick-{id}")),
                 if picked { Check::On } else { Check::Off },
-                cx.listener(move |this, _, _, cx| this.toggle(id, cx)),
+                cx.listener(move |this, ev: &ClickEvent, _, cx| {
+                    this.toggle_row(root_chk.clone(), row_ix, &ids_chk, ev.modifiers().shift, cx);
+                }),
             ))
             .child(
                 div()
@@ -596,16 +823,32 @@ impl ManageView {
             .child(cell(COL_FREES).child(match frees {
                 Some(Some(b)) => div().text_color(p.text).child(format::bytes(b)).into_any_element(),
                 Some(None) => div().text_color(p.faint).child("—").into_any_element(),
+                None if over_cap => div().text_color(p.faint).child("—").into_any_element(),
                 None => spinner(p.faint, 12.).into_any_element(),
             }))
-            .child(div().w(px(COL_ACTION)).flex_shrink_0().flex().justify_end().child(delete))
+            .child(
+                div()
+                    .w(px(COL_ACTION))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(4.))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(pin_btn)
+                    .child(delete),
+            )
     }
 
     fn footer(&self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
         let busy = self.busy;
         let n = self.selected.len();
         let bulk_confirm = self.confirm == Some(Confirm::Bulk);
-        let store_path = self.state.read(cx).store.path().to_path_buf();
+        let (store_path, total_saved) = {
+            let s = self.state.read(cx);
+            (s.store.path().to_path_buf(), s.scans.iter().filter(|x| !x.temporary).count())
+        };
+        let has_uncomputed_frees = !self.compute_all_frees && total_saved > EAGER_FREES_CAP;
         div()
             .flex_shrink_0()
             .px(px(18.))
@@ -678,6 +921,21 @@ impl ManageView {
                 )
             })
             .child(div().flex_1())
+            .when(has_uncomputed_frees, |el| {
+                el.child(
+                    Button::new("calc-all-frees")
+                        .small()
+                        .ghost()
+                        .label("Calculate all sizes")
+                        .tooltip("Compute “Deleting frees” for older scans beyond the 50 most recent")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.compute_all_frees = true;
+                            this.frees_version = None;
+                            this.refresh(cx);
+                            cx.notify();
+                        })),
+                )
+            })
             .child(
                 Button::new("reveal-db")
                     .small()

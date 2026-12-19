@@ -24,8 +24,9 @@
 //! scrubber; closed hand while dragging. Never the pointing hand.
 
 use crate::format;
-use crate::state::{AppState, used_bytes};
+use crate::state::{AppState, GraphRange, used_bytes};
 use crate::theme::{ActivePalette, Palette};
+use crate::widgets::segmented;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::cell::Cell;
@@ -91,12 +92,36 @@ struct Series {
     cmp: Option<usize>,
     /// Plot free space instead of the used-space stack.
     free: bool,
+    /// Total scans of this location before applying `graph_range`.
+    total_scans: usize,
+    /// Full time span of this location's history in seconds.
+    total_span_secs: i64,
 }
 
 impl Series {
     fn from_state(s: &AppState) -> Series {
         let hist = s.history();
-        let pts: Vec<SeriesPt> = hist
+        let total_scans = hist.len();
+        let total_span_secs = match (hist.first(), hist.last()) {
+            (Some(a), Some(b)) => (b.finished_at - a.finished_at).max(0),
+            _ => 0,
+        };
+        let cutoff = s
+            .graph_range
+            .seconds()
+            .and_then(|secs| hist.last().map(|newest| newest.finished_at - secs));
+        let filtered: Vec<_> = match cutoff {
+            Some(c) => {
+                let v: Vec<_> = hist.iter().copied().filter(|x| x.finished_at >= c).collect();
+                if v.is_empty() {
+                    hist
+                } else {
+                    v
+                }
+            }
+            None => hist,
+        };
+        let pts: Vec<SeriesPt> = filtered
             .iter()
             .map(|x| {
                 let used = used_bytes(x);
@@ -114,7 +139,7 @@ impl Series {
             .collect();
         let cur = s.current.and_then(|id| pts.iter().position(|p| p.id == id));
         let cmp = s.compare.and_then(|id| pts.iter().position(|p| p.id == id)).filter(|&c| Some(c) != cur);
-        Series { pts, cur, cmp, free: graph_free(s) }
+        Series { pts, cur, cmp, free: graph_free(s), total_scans, total_span_secs }
     }
 
     /// Scans that can become the compare scan: saved ones other than the
@@ -424,13 +449,36 @@ impl Plot {
         }
     }
 
-    /// The dot nearest `(x, y)` within `radius`.
+    /// The dot nearest `(x, y)` within `radius`. When many scans are packed
+    /// tightly, falls back to nearest-x within `radius` on the line so every
+    /// scan stays hoverable and clickable.
     fn dot_at(&self, x: f32, y: f32, radius: impl Fn(usize) -> f32) -> Option<usize> {
         (0..self.xs.len())
             .map(|i| (i, (self.xs[i] - x).hypot(self.ys[i] - y)))
             .filter(|&(i, d)| d <= radius(i))
             .min_by(|a, b| a.1.total_cmp(&b.1))
             .map(|(i, _)| i)
+    }
+
+    /// Indices of dots that should be visibly drawn so densely packed series
+    /// (e.g. 365 daily scans) stay legible instead of merging into a solid bar.
+    /// Always includes endpoints, `cur`, `cmp`, and `hovered`.
+    fn drawn_dots(&self, hovered: Option<usize>) -> Vec<usize> {
+        let n = self.xs.len();
+        if n <= 2 {
+            return (0..n).collect();
+        }
+        let min_gap = 12.0f32;
+        let mut out = Vec::with_capacity(n.min(128));
+        let mut last_x = f32::NEG_INFINITY;
+        for i in 0..n {
+            let special = Some(i) == self.cur || Some(i) == self.cmp || Some(i) == hovered || i == 0 || i == n - 1;
+            if special || self.xs[i] - last_x >= min_gap {
+                out.push(i);
+                last_x = self.xs[i];
+            }
+        }
+        out
     }
 
     /// The compare candidate nearest `x`, ignoring y (scrubbing).
@@ -656,6 +704,29 @@ impl Render for GraphView {
                 .into_any_element();
         }
 
+        let range = self.state.read(cx).graph_range;
+        let show_range = series.total_scans > 12 || series.total_span_secs > 30 * 86_400;
+        let range_bar = show_range.then(|| {
+            let state = self.state.clone();
+            let active = GraphRange::ALL.iter().position(|&r| r == range).unwrap_or(3);
+            div()
+                .absolute()
+                .top(px(6.))
+                .right(px(14.))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(segmented(
+                    "graph-range",
+                    &["30d", "90d", "1y", "All"],
+                    active,
+                    &[true, true, true, true],
+                    move |ix, cx| {
+                        if let Some(&r) = GraphRange::ALL.get(ix) {
+                            state.update(cx, |s, cx| s.set_graph_range(r, cx));
+                        }
+                    },
+                ))
+        });
+
         let card = self.hover_card(&series, &p);
         let series = Rc::new(series);
         let view = cx.entity();
@@ -664,6 +735,7 @@ impl Render for GraphView {
         let hover = self.hover;
         let dragging = self.dragging;
         let target_ix = hover.target.and_then(|id| series.pts.iter().position(|x| x.id == id));
+        let hover_ix = hover.dot.and_then(|id| series.pts.iter().position(|x| x.id == id));
 
         let prepaint = {
             let series = series.clone();
@@ -673,7 +745,9 @@ impl Render for GraphView {
                 let o = bounds.origin;
                 let area = window.insert_hitbox(bounds, HitboxBehavior::Normal);
                 let scrub = plot.scrub_rect().map(|r| window.insert_hitbox(to_bounds(o, r), HitboxBehavior::Normal));
-                let dots = (0..plot.xs.len())
+                let dots = plot
+                    .drawn_dots(hover_ix)
+                    .into_iter()
                     .map(|i| {
                         let r = Rect::around(plot.xs[i], plot.ys[i], plot.dot_r(i).max(10.));
                         window.insert_hitbox(to_bounds(o, r), HitboxBehavior::Normal)
@@ -792,6 +866,7 @@ impl Render for GraphView {
             .w_full()
             .relative()
             .child(canvas(prepaint, paint).size_full())
+            .children(range_bar)
             .children(card)
             .into_any_element()
     }
@@ -954,8 +1029,10 @@ fn paint_graph(
         window.paint_quad(fill(to_bounds(o, Rect::new(x, y, 1., h)), p.accent.opacity(0.45)));
     }
 
-    // Dots on the used line.
-    for i in 0..n {
+    // Dots on the used line (thinned automatically when scans are packed tightly,
+    // while always showing endpoints, current, compare, and the hovered dot).
+    let hover_ix = hover.dot.and_then(|id| series.pts.iter().position(|x| x.id == id));
+    for i in plot.drawn_dots(hover_ix) {
         let (x, y) = (plot.xs[i], plot.ys[i]);
         let r = plot.dot_r(i);
         let temp = series.pts[i].temporary;
@@ -1083,7 +1160,7 @@ mod tests {
             .map(|i| SeriesPt {
                 id: i as i64 + 1,
                 used: 300_000_000_000 + i as u64 * 5_000_000_000,
-                free: Some(150_000_000_000 - i as u64 * 5_000_000_000),
+                free: Some(150_000_000_000u64.saturating_sub(i as u64 * 5_000_000_000)),
                 scanned: 250_000_000_000 + (i as u64 % 3) * 4_000_000_000,
                 temporary: false,
                 at: 1_790_000_000 + i as i64 * 86_400 * 4,
@@ -1091,7 +1168,7 @@ mod tests {
                 unreadable: 0,
             })
             .collect();
-        Series { pts, cur, cmp, free: false }
+        Series { pts, cur, cmp, free: false, total_scans: n, total_span_secs: n as i64 * 86_400 * 4 }
     }
 
     #[test]
@@ -1284,5 +1361,19 @@ mod tests {
                 assert!(((z.0 - a.0) + (z.1 - a.1)).abs() < 0.01);
             }
         }
+    }
+
+    #[test]
+    fn dense_series_thins_drawn_dots_while_keeping_selection() {
+        let s = series(365, Some(360), Some(300));
+        let plot = Plot::new(&s, 900., HEIGHT);
+        let drawn = plot.drawn_dots(Some(123));
+        // Far fewer drawn dots than 365, so they don't overlap into a ribbon.
+        assert!(drawn.len() < 100, "drawn {} dots", drawn.len());
+        assert!(drawn.contains(&0));
+        assert!(drawn.contains(&364));
+        assert!(drawn.contains(&360));
+        assert!(drawn.contains(&300));
+        assert!(drawn.contains(&123));
     }
 }

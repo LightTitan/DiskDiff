@@ -205,6 +205,8 @@ pub fn scan_full(s: &ScanInfo) -> Value {
         "unreadable": s.unreadable,
         "full_access": s.full_access,
         "temporary": s.temporary,
+        "pinned": s.pinned,
+        "scheduled": s.scheduled,
         "note": s.note,
     })
 }

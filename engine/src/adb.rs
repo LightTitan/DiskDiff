@@ -538,6 +538,7 @@ pub fn scan(store: &Store, target: &AdbTarget, temporary: bool, progress: &Progr
         unreadable: progress.unreadable.load(Relaxed),
         full_access: true,
         temporary,
+        scheduled: false,
         largest,
     })?;
     Ok(ScanOutcome { scan_id, nodes_added, bytes_added, seconds: t0.elapsed().as_secs_f64() })
@@ -886,6 +887,7 @@ Filesystem     1K-blocks      Used Available Use% Mounted on
                 unreadable: 0,
                 full_access: true,
                 temporary: false,
+                scheduled: false,
                 largest: vec![LargeFile { path: "Download/film.mp4".into(), size: 12_000_000 }],
             })
             .unwrap();
