@@ -168,9 +168,9 @@ jobs:
             | Download | Status |
             |---|---|
             | `DiskDiff_${{ needs.version.outputs.version }}_universal.dmg` (macOS) | Tested |
-            | `DiskDiff_${{ needs.version.outputs.version }}_x64-setup.exe` (Windows) | **Untested** |
-            | `DiskDiff_${{ needs.version.outputs.version }}_amd64.AppImage` (Linux) | **Untested** |
-            | `DiskDiff_${{ needs.version.outputs.version }}_amd64.deb` (Ubuntu, Debian) | **Untested** |
+            | `DiskDiff_${{ needs.version.outputs.version }}_x64-setup.exe` (Windows) | Automated tests only |
+            | `DiskDiff_${{ needs.version.outputs.version }}_amd64.AppImage` (Linux) | Automated tests only |
+            | `DiskDiff_${{ needs.version.outputs.version }}_amd64.deb` (Ubuntu, Debian) | Automated tests only |
           draft: true
           files: |
             dist/DiskDiff_${{ needs.version.outputs.version }}_universal.dmg
