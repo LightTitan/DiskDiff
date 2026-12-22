@@ -632,18 +632,19 @@ mod tests {
             id
         });
 
-        let policy = RetentionPolicy::default();
+        let root = std::path::PathBuf::from(&store.scans().unwrap()[0].root);
+        let policy = RetentionPolicy { locations: vec![(root, crate::KeepLimits::default())], ..Default::default() };
         let plan = plan_prune(&store.scans().unwrap(), &policy, now);
         assert_eq!(plan.delete, [old, other_old]);
-        assert_eq!(store.prune_automatically(now, || policy).unwrap().deleted_scans, 0);
+        assert_eq!(store.prune_automatically(now, || policy.clone()).unwrap().deleted_scans, 0);
 
         store.set_pinned(old, true).unwrap();
-        assert!(store.prune_confirmed(policy, now, &plan).is_err());
+        assert!(store.prune_confirmed(policy.clone(), now, &plan).is_err());
         assert_eq!(store.scans().unwrap().len(), 3);
 
         let updated_plan = plan_prune(&store.scans().unwrap(), &policy, now);
         assert_eq!(updated_plan.delete, [other_old]);
-        assert_eq!(store.prune_confirmed(policy, now, &updated_plan).unwrap().deleted_scans, 1);
+        assert_eq!(store.prune_confirmed(policy.clone(), now, &updated_plan).unwrap().deleted_scans, 1);
         assert_eq!(store.scans().unwrap().len(), 2);
         store.set_pinned(old, false).unwrap();
         let enabled = RetentionPolicy { enabled: true, ..policy };

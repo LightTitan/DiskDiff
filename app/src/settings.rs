@@ -1,6 +1,6 @@
 //! Preferences that survive a relaunch, stored as JSON next to the database.
 
-use diskdiff_engine::RetentionPolicy;
+use diskdiff_engine::{KeepLimits, RetentionPolicy, adb};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -31,11 +31,14 @@ pub struct LocationSchedule {
     pub hour: u8,
     /// Local minute 0..=59.
     pub minute: u8,
+    /// When this schedule was set or allowed to run; scheduled times before
+    /// that don't count as missed.
+    pub since: Option<i64>,
 }
 
 impl Default for LocationSchedule {
     fn default() -> Self {
-        LocationSchedule { cadence: ScheduleCadence::Off, hour: 3, minute: 0 }
+        LocationSchedule { cadence: ScheduleCadence::Off, hour: 3, minute: 0, since: None }
     }
 }
 
@@ -49,35 +52,55 @@ pub enum ScanNotify {
     StartAndFinish,
 }
 
-/// Automatic Time Machine–style scan thinning settings.
+/// How long scans are kept, see [`KeepLimits`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
-pub struct RetentionSettings {
-    pub enabled: bool,
+pub struct KeepPeriods {
     pub keep_daily_days: u32,
     pub keep_weekly_weeks: u32,
     pub keep_monthly_months: u32,
 }
 
-impl Default for RetentionSettings {
+impl Default for KeepPeriods {
     fn default() -> Self {
-        let d = RetentionPolicy::default();
-        RetentionSettings {
-            enabled: d.enabled,
-            keep_daily_days: d.keep_daily_days,
-            keep_weekly_weeks: d.keep_weekly_weeks,
-            keep_monthly_months: d.keep_monthly_months,
-        }
+        let d = KeepLimits::default();
+        KeepPeriods { keep_daily_days: d.daily_days, keep_weekly_weeks: d.weekly_weeks, keep_monthly_months: d.monthly_months }
     }
 }
 
-impl From<RetentionSettings> for RetentionPolicy {
-    fn from(r: RetentionSettings) -> Self {
+impl From<KeepPeriods> for KeepLimits {
+    fn from(k: KeepPeriods) -> Self {
+        KeepLimits { daily_days: k.keep_daily_days, weekly_weeks: k.keep_weekly_weeks, monthly_months: k.keep_monthly_months }
+    }
+}
+
+/// Automatic Time Machine–style scan thinning settings.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RetentionSettings {
+    pub enabled: bool,
+    /// The locations whose old scans may be deleted, picked by the user.
+    pub locations: Vec<PathBuf>,
+    /// The periods every location shares.
+    #[serde(flatten)]
+    pub keep: KeepPeriods,
+    /// Use `own` instead of the shared periods.
+    pub per_location: bool,
+    /// Periods set for one location; the shared ones apply until then.
+    pub own: HashMap<PathBuf, KeepPeriods>,
+}
+
+impl RetentionSettings {
+    pub fn periods_for(&self, root: &Path) -> KeepPeriods {
+        self.own.get(root).copied().filter(|_| self.per_location).unwrap_or(self.keep)
+    }
+}
+
+impl From<&RetentionSettings> for RetentionPolicy {
+    fn from(r: &RetentionSettings) -> Self {
         RetentionPolicy {
             enabled: r.enabled,
-            keep_daily_days: r.keep_daily_days,
-            keep_weekly_weeks: r.keep_weekly_weeks,
-            keep_monthly_months: r.keep_monthly_months,
+            locations: r.locations.iter().map(|l| (l.clone(), r.periods_for(l).into())).collect(),
         }
     }
 }
@@ -102,6 +125,9 @@ pub struct Settings {
     pub device_names: HashMap<String, String>,
     /// Per-location scheduled scan settings.
     pub schedules: HashMap<PathBuf, LocationSchedule>,
+    /// Scan every location on `shared_schedule` instead of its own schedule.
+    pub same_schedule: bool,
+    pub shared_schedule: LocationSchedule,
     /// Explicit permission to register and run the OS background scheduler.
     pub background_scans_enabled: bool,
     /// The executable the OS scheduler was last told to run.
@@ -129,6 +155,8 @@ impl Default for Settings {
             sidebar_width: crate::sidebar::DEFAULT_WIDTH,
             device_names: HashMap::new(),
             schedules: HashMap::new(),
+            same_schedule: false,
+            shared_schedule: LocationSchedule::default(),
             background_scans_enabled: false,
             scheduler_executable: None,
             skip_on_battery: true,
@@ -176,8 +204,21 @@ impl Settings {
         Ok(())
     }
 
+    /// Counts scheduled times from `now` on, so none before that seem missed.
+    pub fn start_schedules(&mut self, now: i64) {
+        self.shared_schedule.since = Some(now);
+        self.schedules.values_mut().for_each(|s| s.since = Some(now));
+    }
+
+    /// Phones can't be scanned on a schedule, so theirs is always off.
     pub fn schedule_for(&self, root: &Path) -> LocationSchedule {
-        self.schedules.get(root).cloned().unwrap_or_default()
+        if adb::is_adb(root) {
+            LocationSchedule::default()
+        } else if self.same_schedule {
+            self.shared_schedule.clone()
+        } else {
+            self.schedules.get(root).cloned().unwrap_or_default()
+        }
     }
 }
 
@@ -226,5 +267,29 @@ impl ScheduleStatus {
                 let _ = std::fs::rename(tmp, p);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::prelude::v1::test;
+
+    #[test]
+    fn cleanup_periods_are_shared_until_set_per_location() {
+        // Saved before locations could have their own periods.
+        let mut r: RetentionSettings =
+            serde_json::from_str(r#"{"enabled":true,"locations":["Photos"],"keep_daily_days":30,"keep_monthly_months":24}"#).unwrap();
+        let photos = Path::new("Photos");
+        assert_eq!(r.keep, KeepPeriods { keep_daily_days: 30, keep_weekly_weeks: 4, keep_monthly_months: 24 });
+        assert_eq!(r.periods_for(photos), r.keep);
+
+        r.own.insert(photos.into(), KeepPeriods { keep_daily_days: 3, ..r.keep });
+        assert_eq!(r.periods_for(photos).keep_daily_days, 30);
+        r.per_location = true;
+        let r: RetentionSettings = serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap();
+        assert_eq!(r.periods_for(photos).keep_daily_days, 3);
+        assert_eq!(r.periods_for(Path::new("Project")).keep_daily_days, 30);
+        assert_eq!(RetentionPolicy::from(&r).locations, [(photos.to_path_buf(), r.periods_for(photos).into())]);
     }
 }

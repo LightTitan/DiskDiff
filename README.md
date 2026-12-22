@@ -63,13 +63,15 @@ subvolumes or datasets, but never other disks, network shares, snapshots or tmpf
 ## Scheduled scans
 
 On macOS and Linux, **File → Scheduled Scans…** scans a location daily or weekly, even while
-DiskDiff is closed. Nothing runs until you allow background scans there. They run at low priority
+DiskDiff is closed, on one schedule for all locations or a different one for each. Nothing runs until you allow background scans there. They run at low priority
 and are skipped on battery unless you turn that off. On macOS a menu bar icon shows progress while
 one runs; on Linux you get notifications. DiskDiff registers a launchd agent on macOS, and a
 systemd user timer (or a crontab entry without systemd) on Linux. Turning background scans off
 removes it.
 
-**Automatic scan cleanup**, off by default, thins out old scans. Unless you change the periods, it
+**Automatic scan cleanup**, off by default, thins out old scans of the locations you tick there and
+leaves every other location's scans alone. The periods can be the same for all locations or
+different for each. Unless you change them, it
 keeps every scan of the last 7 days, one per week for the 4 weeks before that and one per month for
 the 12 months before those, and deletes anything older. Scans you pin in **File → Manage Scans…**
 and the newest scan of each location are always kept. Only saved scans are deleted, never your
@@ -247,7 +249,7 @@ Development hooks (environment variables, see `app/src/dev.rs`):
 - `DISKDIFF_KEYS="down right l"`: replay keystrokes.
 - `DISKDIFF_ACTION=diskdiff::About`: dispatch an action by name, e.g. a menu command.
 - `DISKDIFF_PRINT_MENUS=1`: print the menu bar.
-- `DISKDIFF_MOUSE="d:40,520 m:40,600 u:40,600"`: replay mouse steps in window points (`d` press, `m` move held, `u` release, `h` hover, `c` click, `dc` double-click, `w:ms` wait).
+- `DISKDIFF_MOUSE="d:40,520 m:40,600 u:40,600"`: replay mouse steps in window points (`d` press, `m` move held, `u` release, `h` hover, `c` click, `dc` double-click, `s:x,y,dy` scroll, `w:ms` wait, `shot:out.png` save the window, `quit:` quit).
 - `DISKDIFF_PRINT_CLOUD=/abs/path`: print live cloud sizes of a folder's entries and quit. Launch the bundle with `open -n --env … --stdout out.txt target/DiskDiff.app` so it runs with the app's own permissions.
 - `DISKDIFF_SCROLL="700,800:4,-18*25"`: replay a trackpad gesture at a window point (dx, dy per event, event count). Prefix the step with `L` for mouse-wheel lines and `S` for Shift, e.g. `700,800:LS0,3*4`.
 

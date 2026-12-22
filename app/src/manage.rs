@@ -393,14 +393,14 @@ impl Render for ManageView {
                                     let s3 = state.clone();
                                     let t4 = this.clone();
                                     let s4 = state.clone();
-                                    menu.item(PopupMenuItem::new("What smart cleanup would remove").on_click(
+                                    menu.item(PopupMenuItem::new("What scan cleanup would delete").on_click(
                                         move |_, _, cx| {
                                             let ids = {
                                                 let s = s1.read(cx);
-                                                let policy = RetentionPolicy::from(s.settings.retention);
+                                                let policy = RetentionPolicy::from(&s.settings.retention);
                                                 retention::plan_prune(&s.scans, &policy, schedule::now_unix()).delete
                                             };
-                                            t1.update(cx, |v, cx| v.select_ids(ids, "smart cleanup", cx));
+                                            t1.update(cx, |v, cx| v.select_ids(ids, "scan cleanup", cx));
                                         },
                                     ))
                                     .item(PopupMenuItem::new("Older than 30 days (unpinned)").on_click(

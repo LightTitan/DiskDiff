@@ -13,6 +13,6 @@ pub mod scan;
 pub mod store;
 
 pub use query::{Change, Item, Listing, Moved, Status};
-pub use retention::{PruneOutcome, PrunePlan, RetentionPolicy};
+pub use retention::{KeepLimits, PruneOutcome, PrunePlan, RetentionPolicy};
 pub use scan::{Progress, ScanOptions, ScanOutcome};
 pub use store::{LargeFile, ScanInfo, Store, StoreStats};

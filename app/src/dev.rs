@@ -121,11 +121,28 @@ pub fn hooks<V: 'static>(window: WindowHandle<V>, state: Entity<AppState>, cx: &
     if let Ok(spec) = std::env::var("DISKDIFF_MOUSE") {
         // Space-separated steps in window points: `d:x,y` press, `m:x,y`
         // move with the button held, `h:x,y` hover, `u:x,y` release,
-        // `c:x,y` click, `dc:x,y` double-click, `w:ms` wait.
+        // `c:x,y` click, `dc:x,y` double-click, `s:x,y,dy` scroll, `w:ms` wait,
+        // `shot:out.png` save the window, `quit:` quit.
         cx.spawn(async move |cx| {
             cx.background_executor().timer(Duration::from_millis(1500)).await;
             for step in spec.split_whitespace() {
                 let Some((op, arg)) = step.split_once(':') else { continue };
+                // macOS doesn't redraw a covered window: do it here, so clicks
+                // and pictures always use the current layout.
+                let _ = cx.update(|cx| AnyWindowHandle::from(window).update(cx, |_, window, cx| window.draw(cx).clear(cx)));
+                if op == "quit" {
+                    let _ = cx.update(|cx| cx.quit());
+                    return;
+                }
+                if op == "shot" {
+                    let _ = cx.update(|cx| {
+                        let _ = window.update(cx, |_, window, _| match window.render_to_image() {
+                            Ok(img) => img.save(arg).unwrap(),
+                            Err(e) => eprintln!("capture failed (debug builds only): {e}"),
+                        });
+                    });
+                    continue;
+                }
                 let n: Vec<f32> = arg.split(',').filter_map(|v| v.parse().ok()).collect();
                 if op == "w" {
                     cx.background_executor().timer(Duration::from_millis(n.first().copied().unwrap_or(100.) as u64)).await;
@@ -141,6 +158,15 @@ pub fn hooks<V: 'static>(window: WindowHandle<V>, state: Entity<AppState>, cx: &
                 let up = |n| MouseUpEvent { button: left, position: at, modifiers: mods, click_count: n }.to_platform_input();
                 let moved = |held| MouseMoveEvent { position: at, pressed_button: held, modifiers: mods }.to_platform_input();
                 let events = match op {
+                    "s" => vec![
+                        ScrollWheelEvent {
+                            position: at,
+                            delta: ScrollDelta::Pixels(point(px(0.), px(n.get(2).copied().unwrap_or(0.)))),
+                            modifiers: mods,
+                            touch_phase: TouchPhase::Moved,
+                        }
+                        .to_platform_input(),
+                    ],
                     "d" => vec![down(1)],
                     "u" => vec![up(1)],
                     "m" => vec![moved(Some(left))],

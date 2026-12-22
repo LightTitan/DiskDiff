@@ -12,37 +12,39 @@
 
 use crate::store::ScanInfo;
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const DAY: i64 = 86_400;
 
+/// How long one location's scans are kept.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct RetentionPolicy {
-    pub enabled: bool,
-    /// Keep every scan within the last `keep_daily_days` days.
-    pub keep_daily_days: u32,
+pub struct KeepLimits {
+    /// Keep every scan within the last `daily_days` days.
+    pub daily_days: u32,
     /// Beyond the daily window, keep 1 scan per calendar week for this many weeks.
-    pub keep_weekly_weeks: u32,
+    pub weekly_weeks: u32,
     /// Beyond the weekly window, keep 1 scan per calendar month for this many months.
-    pub keep_monthly_months: u32,
+    pub monthly_months: u32,
 }
 
-impl Default for RetentionPolicy {
+impl Default for KeepLimits {
     fn default() -> Self {
-        RetentionPolicy {
-            enabled: false,
-            keep_daily_days: 7,
-            keep_weekly_weeks: 4,
-            keep_monthly_months: 12,
-        }
+        KeepLimits { daily_days: 7, weekly_weeks: 4, monthly_months: 12 }
     }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RetentionPolicy {
+    pub enabled: bool,
+    /// Only scans of these locations are ever deleted; none are by default.
+    pub locations: Vec<(PathBuf, KeepLimits)>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PrunePlan {
     /// Scan IDs to delete, oldest first.
     pub delete: Vec<i64>,
-    /// Number of saved (non-temporary) scans that will remain.
+    /// Number of saved (non-temporary) scans of the policy's locations that will remain.
     pub kept: usize,
 }
 
@@ -55,19 +57,20 @@ pub struct PruneOutcome {
 /// Computes which saved scans would be removed under `policy` at unix time `now`.
 /// Pure and deterministic so the UI can preview cleanup without touching SQLite.
 pub fn plan_prune(scans: &[ScanInfo], policy: &RetentionPolicy, now: i64) -> PrunePlan {
-    let mut by_root: HashMap<&Path, Vec<&ScanInfo>> = HashMap::new();
+    let mut by_root: HashMap<&Path, (KeepLimits, Vec<&ScanInfo>)> = HashMap::new();
     let mut total_saved = 0usize;
     for s in scans.iter().filter(|s| !s.temporary) {
+        let root = Path::new(&s.root);
+        let Some(&(_, rules)) = policy.locations.iter().find(|(l, _)| l == root) else { continue };
         total_saved += 1;
-        by_root.entry(Path::new(&s.root)).or_default().push(s);
+        by_root.entry(root).or_insert((rules, Vec::new())).1.push(s);
     }
 
-    let daily_cutoff = now - i64::from(policy.keep_daily_days) * DAY;
-    let weekly_cutoff = daily_cutoff - i64::from(policy.keep_weekly_weeks) * 7 * DAY;
-    let monthly_cutoff = weekly_cutoff - i64::from(policy.keep_monthly_months) * 30 * DAY;
-
     let mut to_delete: Vec<(i64, i64)> = Vec::new();
-    for mut group in by_root.into_values() {
+    for (rules, mut group) in by_root.into_values() {
+        let daily_cutoff = now - i64::from(rules.daily_days) * DAY;
+        let weekly_cutoff = daily_cutoff - i64::from(rules.weekly_weeks) * 7 * DAY;
+        let monthly_cutoff = weekly_cutoff - i64::from(rules.monthly_months) * 30 * DAY;
         // Newest first so the newest scan in each bucket is the one kept.
         group.sort_by_key(|s| std::cmp::Reverse((s.finished_at, s.id)));
         let mut seen_weeks: HashSet<(i32, u32)> = HashSet::new();
@@ -163,6 +166,43 @@ mod tests {
         }
     }
 
+    fn policy(locations: &[&str]) -> RetentionPolicy {
+        RetentionPolicy {
+            enabled: true,
+            locations: locations.iter().map(|l| (PathBuf::from(l), KeepLimits::default())).collect(),
+        }
+    }
+
+    #[test]
+    fn only_chosen_locations_are_cleaned_up() {
+        let now = 1_800_000_000i64;
+        let scans: Vec<ScanInfo> = ["/Disk", "/Downloads", "/Forgotten"]
+            .iter()
+            .zip([0, 10, 20])
+            .flat_map(|(root, id)| [(1, 900), (2, 800), (3, 1)].map(|(n, age)| scan(id + n, root, now - age * DAY, false, false)))
+            .collect();
+        assert_eq!(plan_prune(&scans, &policy(&[]), now), PrunePlan::default());
+        assert_eq!(plan_prune(&scans, &policy(&["/Downloads"]), now), PrunePlan { delete: vec![11, 12], kept: 1 });
+        assert_eq!(plan_prune(&scans, &policy(&["/Disk", "/Downloads"]), now).delete.len(), 4);
+    }
+
+    #[test]
+    fn each_location_follows_its_own_rules() {
+        let now = 1_800_000_000i64;
+        let scans: Vec<ScanInfo> = ["/Disk", "/Downloads"]
+            .iter()
+            .zip([0, 100])
+            .flat_map(|(root, id)| (1..=20).map(move |age| scan(id + age, root, now - age * DAY, false, false)))
+            .collect();
+        let mut policy = policy(&["/Disk", "/Downloads"]);
+        policy.locations[0].1.daily_days = 30;
+        policy.locations[1].1 = KeepLimits { daily_days: 3, weekly_weeks: 0, monthly_months: 0 };
+        let plan = plan_prune(&scans, &policy, now);
+        // Every scan of the disk stays, only the last 3 days of Downloads do.
+        assert_eq!(plan.kept, 23);
+        assert_eq!(plan.delete, (104..=120).rev().collect::<Vec<i64>>());
+    }
+
     #[test]
     fn daily_scans_over_two_years_thin_to_bounded_history() {
         let now = 1_800_000_000i64;
@@ -170,7 +210,7 @@ mod tests {
         let scans: Vec<ScanInfo> = (0..450)
             .map(|d| scan(d + 1, "/Disk", now - (449 - d) * DAY, false, false))
             .collect();
-        let policy = RetentionPolicy { enabled: true, keep_daily_days: 7, keep_weekly_weeks: 4, keep_monthly_months: 12 };
+        let policy = policy(&["/Disk", "/Archive", "/Temp"]);
         let plan = plan_prune(&scans, &policy, now);
         // Should keep ~8 recent daily + ~4 weekly + ~12 monthly = ~23-26 scans out of 450.
         assert!(plan.kept >= 20 && plan.kept <= 28, "kept {} scans", plan.kept);
@@ -198,7 +238,7 @@ mod tests {
             // Temporary scan: untouched.
             scan(5, "/Temp", now - 500 * DAY, false, true),
         ];
-        let policy = RetentionPolicy { enabled: true, keep_daily_days: 7, keep_weekly_weeks: 4, keep_monthly_months: 12 };
+        let policy = policy(&["/Disk", "/Archive", "/Temp"]);
         let plan = plan_prune(&scans, &policy, now);
         assert_eq!(plan.delete, vec![2]);
         assert_eq!(plan.kept, 3);

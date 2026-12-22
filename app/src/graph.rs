@@ -58,6 +58,8 @@ const MONTH_GAP: f32 = 80.;
 const TICK_FONT: f32 = 10.;
 const PILL_FONT: f32 = 10.5;
 const LH: f32 = 12.;
+/// Space the range buttons take at the top right, with their margins.
+const RANGE_BAR_W: f32 = 176.;
 /// Horizontal padding and height of the change pill.
 const PILL_PX: f32 = 7.;
 const PILL_H: f32 = 16.;
@@ -761,7 +763,7 @@ impl Render for GraphView {
         let paint = move |bounds: Bounds<Pixels>, prep: Prepared, window: &mut Window, cx: &mut App| {
             let o = bounds.origin;
             let plot = prep.plot.clone();
-            paint_graph(&series, &plot, hover, target_ix, o, &p, window, cx);
+            paint_graph(&series, &plot, hover, target_ix, show_range, o, &p, window, cx);
 
             // Cursors: later requests win where hitboxes overlap.
             if dragging {
@@ -920,6 +922,7 @@ fn paint_graph(
     plot: &Plot,
     hover: Hover,
     target_ix: Option<usize>,
+    range_bar: bool,
     o: Point<Pixels>,
     p: &Palette,
     window: &mut Window,
@@ -994,7 +997,8 @@ fn paint_graph(
         }
         let disk = series.pts.iter().rev().find_map(|x| x.free.map(|f| x.used + f)).unwrap_or(0);
         let t = shape(window, &format!("{} disk", format::bytes(disk)), TICK_FONT, FontWeight::NORMAL, p.dim);
-        draw_text(&t, o, x1 - t.w, last.1 - 3. - LH, LH, window, cx);
+        let end = if range_bar { x1.min(plot.left + plot.iw + M_RIGHT - RANGE_BAR_W) } else { x1 };
+        draw_text(&t, o, end - t.w, last.1 - 3. - LH, LH, window, cx);
     }
 
     // The cut in the stack: at the bottom, or the top for free space.

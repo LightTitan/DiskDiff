@@ -10,7 +10,7 @@ use crate::schedules_view::SchedulesView;
 use crate::state::{AppState, Screen, SortKey, location_detail_with, location_name_with};
 use crate::summary::SummaryView;
 use crate::theme::{ActivePalette, Palette};
-use crate::widgets::{icon, icon_button, segmented};
+use crate::widgets::{fit_menu, icon, icon_button, segmented};
 use diskdiff_engine::adb;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
@@ -298,8 +298,8 @@ impl Workspace {
             .label(label)
             .tooltip(tooltip)
             .disabled(s.is_scanning())
-            .dropdown_menu(move |menu, _, _| {
-                let mut menu = menu.min_w(px(260.)).max_w(px(400.));
+            .dropdown_menu(move |menu, window, _| {
+                let mut menu = fit_menu(menu, window).min_w(px(260.)).max_w(px(400.));
                 if let Some((id, root)) = &temp {
                     let state = state.clone();
                     let (id, root) = (*id, root.clone());

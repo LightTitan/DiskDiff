@@ -6,6 +6,7 @@
 
 use crate::theme::ActivePalette;
 use gpui_kit::assets::IconName;
+use gpui_kit::component::menu::PopupMenu;
 use gpui_kit::*;
 use gpui_kit::prelude::FluentBuilder as _;
 use std::time::Duration;
@@ -68,6 +69,13 @@ impl RenderOnce for IconButton {
             .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tooltip.clone()).build(window, cx))
             .child(icon(self.name, 15., p.dim))
     }
+}
+
+/// Keeps a menu inside the window: it scrolls when its items don't fit. Use it
+/// for every menu whose length isn't small and fixed; menus don't scroll by
+/// default, so items past the window's edge can't be reached.
+pub fn fit_menu(menu: PopupMenu, window: &Window) -> PopupMenu {
+    menu.scrollable(true).max_h((window.viewport_size().height - px(48.)).max(px(120.)))
 }
 
 /// A compact segmented control. `enabled[i] == false` greys out segment i.

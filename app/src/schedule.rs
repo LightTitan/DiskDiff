@@ -119,10 +119,8 @@ pub struct CalendarSlot {
 /// Collects deduplicated calendar slots from the configured location schedules.
 fn configured_slots(settings: &Settings) -> Vec<CalendarSlot> {
     let mut set = BTreeSet::new();
-    for (root, sched) in &settings.schedules {
-        if adb::is_adb(root) || !settings.locations.contains(root) {
-            continue;
-        }
+    for root in &settings.locations {
+        let sched = settings.schedule_for(root);
         let hour = sched.hour.min(23);
         let minute = sched.minute.min(59);
         match sched.cadence {
@@ -556,31 +554,24 @@ fn shell_quote(s: &str) -> String {
 
 // ---- due calculation & headless runner ------------------------------------
 
-/// Decides whether `sched` is due to run at unix timestamp `now` given its last
-/// successful run timestamp `last_success`.
+/// Decides whether `sched` is due at unix timestamp `now`: its latest scheduled
+/// time has no successful run since. That catches up on times missed while the
+/// computer was off, and a scan shortly before a scheduled time doesn't cancel it.
 pub fn is_due(sched: &LocationSchedule, last_success: Option<i64>, now: i64, local_weekday: u8, local_hour: u8, local_min: u8) -> bool {
-    const DAY: i64 = 86_400;
-    let now_mins = i32::from(local_hour) * 60 + i32::from(local_min);
-    let sched_mins = i32::from(sched.hour.min(23)) * 60 + i32::from(sched.minute.min(59));
-    let elapsed = last_success.map(|t| now.saturating_sub(t));
-    match sched.cadence {
-        ScheduleCadence::Off => false,
-        ScheduleCadence::Daily => match elapsed {
-            None => true,
-            // Catch up if missed a whole day, or run once today's scheduled time arrives
-            // (with a 12-hour guard against double-running on the same day).
-            Some(e) if e >= 22 * 3600 => true,
-            Some(e) => e >= 12 * 3600 && now_mins >= sched_mins,
-        },
+    const DAY_MINS: i64 = 24 * 60;
+    let now_mins = i64::from(local_hour) * 60 + i64::from(local_min);
+    let sched_mins = i64::from(sched.hour.min(23)) * 60 + i64::from(sched.minute.min(59));
+    let mins_since = match sched.cadence {
+        ScheduleCadence::Off => return false,
+        ScheduleCadence::Daily => (now_mins - sched_mins).rem_euclid(DAY_MINS),
         ScheduleCadence::Weekly { weekday } => {
-            let wd = weekday % 7;
-            match elapsed {
-                None => true,
-                Some(e) if e >= 7 * DAY - 3600 => true,
-                Some(e) => e >= 5 * DAY && local_weekday == wd && now_mins >= sched_mins,
-            }
+            let days = i64::from(local_weekday) - i64::from(weekday % 7);
+            (days * DAY_MINS + now_mins - sched_mins).rem_euclid(7 * DAY_MINS)
         }
-    }
+    };
+    let latest_slot = now - now.rem_euclid(60) - mins_since * 60;
+    // Never run and no start known: run. Otherwise only times after both count.
+    last_success.max(sched.since).is_none_or(|t| t < latest_slot)
 }
 
 /// Entry point for `DiskDiff --scheduled-scan [--force] [--root <path>]`.
@@ -678,7 +669,10 @@ pub fn run_headless(args: &[String]) -> i32 {
         worker(live)
     };
 
-    for (root, rec) in records {
+    for (root, mut rec) in records {
+        // A cancelled or failed run doesn't undo the last successful one.
+        let previous = status.runs.get(&root).and_then(|r| r.last_success_at);
+        rec.last_success_at = rec.last_success_at.or(previous);
         status.runs.insert(root, rec);
     }
     if let Some(count) = pruned {
@@ -956,9 +950,9 @@ fn run_in_process(
             if !latest.background_scans_enabled || live.is_cancelled() {
                 return RetentionPolicy::default();
             }
-            let policy: RetentionPolicy = latest.retention.into();
+            let policy: RetentionPolicy = (&latest.retention).into();
             if policy.enabled {
-                live.set_text("Cleaning up old scans…", "Applying retention policy");
+                live.set_text("Cleaning up old scans…", "Your files stay on disk");
             }
             policy
         }) {
@@ -973,7 +967,7 @@ fn run_in_process(
     if !completed_summary.is_empty() && matches!(notify_mode, ScanNotify::Finish | ScanNotify::StartAndFinish) {
         let mut msg = completed_summary.join(", ");
         if let Some(n) = pruned {
-            msg.push_str(&format!(" · pruned {n} old scan{}", if n == 1 { "" } else { "s" }));
+            msg.push_str(&format!(" · deleted {n} old scan{}", if n == 1 { "" } else { "s" }));
         }
         status_bar::notify("DiskDiff scan complete", &msg);
     }
@@ -1082,6 +1076,24 @@ mod tests {
     }
 
     #[test]
+    fn one_schedule_can_cover_every_location() {
+        let daily = |hour| LocationSchedule { cadence: ScheduleCadence::Daily, hour, ..Default::default() };
+        let (project, photos) = (PathBuf::from("Project"), PathBuf::from("Photos"));
+        let mut settings = Settings { locations: vec![project.clone(), photos.clone()], ..Settings::default() };
+        settings.schedules.insert(project.clone(), daily(9));
+        settings.shared_schedule = daily(20);
+        let hours = |s: &Settings| configured_slots(s).iter().map(|x| x.hour).collect::<Vec<_>>();
+        assert_eq!(hours(&settings), [9]);
+        assert!(!settings.schedule_for(&photos).cadence.is_enabled());
+
+        settings.same_schedule = true;
+        assert_eq!(hours(&settings), [20]);
+        assert_eq!(settings.schedule_for(&photos), settings.schedule_for(&project));
+        settings.locations.clear();
+        assert!(hours(&settings).is_empty());
+    }
+
+    #[test]
     fn schedule_is_refreshed_once_its_executable_is_gone() {
         let exe = std::env::current_exe().unwrap();
         let gone = exe.with_file_name("DiskDiff_1.AppImage");
@@ -1148,7 +1160,7 @@ mod tests {
 
     #[test]
     fn due_logic_prevents_double_runs_and_catches_up_missed_days() {
-        let daily = LocationSchedule { cadence: ScheduleCadence::Daily, hour: 3, minute: 0 };
+        let daily = LocationSchedule { cadence: ScheduleCadence::Daily, hour: 3, ..Default::default() };
         let now = 1_800_000_000;
         // Never run before -> due.
         assert!(is_due(&daily, None, now, 2, 10, 0));
@@ -1160,5 +1172,26 @@ mod tests {
         assert!(!is_due(&daily, Some(now - 15 * 3600), now, 2, 2, 30));
         // Missed a full day (25 hours ago) -> catch up regardless of clock.
         assert!(is_due(&daily, Some(now - 25 * 3600), now, 2, 2, 30));
+    }
+
+    #[test]
+    fn a_scan_shortly_before_the_scheduled_time_does_not_cancel_it() {
+        let now = 1_800_000_000;
+        let daily = LocationSchedule { cadence: ScheduleCadence::Daily, hour: 17, minute: 30, since: None };
+        // "Scan now" at 17:01, then the schedule fires at 17:30.
+        assert!(is_due(&daily, Some(now - 29 * 60), now, 5, 17, 30));
+        // It ran: another location's time later that day doesn't run it again.
+        assert!(!is_due(&daily, Some(now - 3600), now, 5, 18, 45));
+
+        // Saturday (5) 17:30, scanned on Friday; not due again on Sunday.
+        let weekly = LocationSchedule { cadence: ScheduleCadence::Weekly { weekday: 5 }, hour: 17, minute: 30, since: None };
+        assert!(is_due(&weekly, Some(now - 86_400), now, 5, 17, 30));
+        assert!(!is_due(&weekly, Some(now - 86_400), now, 6, 17, 40));
+        // Set up an hour ago and never run: another location's time doesn't start it.
+        let new = LocationSchedule { since: Some(now - 3600), ..weekly.clone() };
+        assert!(!is_due(&new, None, now, 0, 3, 0));
+        assert!(is_due(&new, None, now, 5, 17, 30));
+        // Missed on Saturday because the Mac was off: caught up on Monday.
+        assert!(is_due(&weekly, Some(now - 6 * 86_400), now, 0, 9, 0));
     }
 }

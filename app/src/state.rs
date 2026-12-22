@@ -397,9 +397,7 @@ impl AppState {
     }
 
     pub fn set_location(&mut self, loc: PathBuf, cx: &mut Context<Self>) {
-        if !self.settings.locations.contains(&loc) {
-            self.settings.locations.push(loc.clone());
-        }
+        self.track_location(&loc, cx);
         self.settings.location = Some(loc.clone());
         self.settings.save();
         self.location = Some(loc);
@@ -407,8 +405,22 @@ impl AppState {
         cx.notify();
     }
 
+    fn track_location(&mut self, loc: &Path, cx: &mut Context<Self>) {
+        if self.settings.locations.iter().any(|l| l == loc) {
+            return;
+        }
+        self.settings.locations.push(loc.to_path_buf());
+        // The first location on a shared schedule is what makes it run.
+        if self.settings.same_schedule && self.settings.background_scans_enabled {
+            self.settings.save();
+            self.sync_scheduler(cx);
+        }
+    }
+
     pub fn forget_location(&mut self, loc: &Path, cx: &mut Context<Self>) {
         self.settings.locations.retain(|l| l != loc);
+        self.settings.retention.locations.retain(|l| l != loc);
+        self.settings.retention.own.remove(loc);
         let removed_schedule = self.settings.schedules.remove(loc).is_some();
         if self.location.as_deref() == Some(loc) {
             self.location = self.settings.locations.first().cloned();
@@ -416,7 +428,7 @@ impl AppState {
             self.select_newest();
         }
         self.settings.save();
-        if removed_schedule && self.settings.background_scans_enabled {
+        if (removed_schedule || self.settings.same_schedule) && self.settings.background_scans_enabled {
             self.sync_scheduler(cx);
         }
         cx.notify();
@@ -443,13 +455,38 @@ impl AppState {
         }
     }
 
-    pub fn set_schedule(&mut self, root: PathBuf, sched: LocationSchedule, cx: &mut Context<Self>) {
+    /// Sets the schedule of one location, or with `None` the one all locations share.
+    pub fn set_schedule(&mut self, root: Option<PathBuf>, mut sched: LocationSchedule, cx: &mut Context<Self>) {
         let mut updated = self.settings.clone();
-        if sched.cadence.is_enabled() {
-            updated.schedules.insert(root, sched);
-        } else {
-            updated.schedules.remove(&root);
+        sched.since = Some(schedule::now_unix());
+        match root {
+            None => updated.shared_schedule = sched,
+            Some(root) if sched.cadence.is_enabled() => {
+                updated.schedules.insert(root, sched);
+            }
+            Some(root) => {
+                updated.schedules.remove(&root);
+            }
         }
+        self.apply_schedule_settings(updated, cx);
+    }
+
+    /// Switches between one schedule for all locations and one for each. Each
+    /// side keeps its settings for when the user switches back.
+    pub fn set_same_schedule(&mut self, same: bool, cx: &mut Context<Self>) {
+        let mut updated = self.settings.clone();
+        if same && !updated.shared_schedule.cadence.is_enabled() {
+            // Start from a schedule the user already picked.
+            if let Some(s) = updated.locations.iter().map(|l| updated.schedule_for(l)).find(|s| s.cadence.is_enabled()) {
+                updated.shared_schedule = s;
+            }
+        }
+        updated.same_schedule = same;
+        updated.start_schedules(schedule::now_unix());
+        self.apply_schedule_settings(updated, cx);
+    }
+
+    fn apply_schedule_settings(&mut self, updated: Settings, cx: &mut Context<Self>) {
         if self.save_schedule_settings(updated, cx) {
             if self.settings.background_scans_enabled {
                 self.sync_scheduler(cx);
@@ -463,6 +500,9 @@ impl AppState {
     pub fn set_background_scans_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
         let mut updated = self.settings.clone();
         updated.background_scans_enabled = enabled;
+        if enabled {
+            updated.start_schedules(schedule::now_unix());
+        }
         if self.save_schedule_settings(updated, cx) {
             self.sync_scheduler(cx);
         }
@@ -537,13 +577,13 @@ impl AppState {
         cx: &mut Context<Self>,
     ) -> Task<anyhow::Result<PruneOutcome>> {
         let store = self.store.clone();
-        let policy: RetentionPolicy = self.settings.retention.into();
+        let policy: RetentionPolicy = (&self.settings.retention).into();
         let manual = confirmed.is_some();
         let now = schedule::now_unix();
         let bg = cx.background_executor().spawn(async move {
             match confirmed {
                 Some(plan) => store.prune_confirmed(policy, now, &plan),
-                None => store.prune_automatically(now, || Settings::load().retention.into()),
+                None => store.prune_automatically(now, || (&Settings::load().retention).into()),
             }
         });
         cx.spawn(async move |this, cx| {
@@ -712,8 +752,8 @@ impl AppState {
                     if !old.is_empty() {
                         let _ = self.store.delete_scans(&old);
                     }
-                } else if !self.settings.locations.contains(&root) {
-                    self.settings.locations.push(root.clone());
+                } else {
+                    self.track_location(&root, cx);
                 }
                 if opts.scheduled {
                     let now = schedule::now_unix();
